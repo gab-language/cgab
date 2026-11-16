@@ -29,16 +29,14 @@ GAB_DYNLIB_NATIVE_FN(fib, await) {
 
   union gab_value_pair res = gab_tfibawait(gab, fib, 0);
 
-  if (res.status == gab_ctimeout) {
+  if (res.status == gab_ctimeout)
     return (union gab_value_pair){{gab_ctimeout, fib}};
-  }
 
-  if (res.status == gab_cvalid) {
-    gab_push(gab, res.vresult);
+  if (res.status == gab_cinvalid)
     return gab_union_cvalid(gab_nil);
-  }
 
-  return res;
+  gab_push(gab, res.status);
+  return gab_union_cvalid(gab_nil);
 }
 
 GAB_DYNLIB_NATIVE_FN(fib, is_done) {

@@ -771,7 +771,7 @@ union gab_value_pair resume_sockbind(struct gab_triple gab,
 union gab_value_pair complete_sockbind(struct gab_triple gab,
                                        struct gab_sock *sock,
                                        const char *hostname, gab_int port) {
-  if (qio_addrfrom(hostname, port, &sock->addr) < 0) {
+  if (qio_addrfrom(hostname, port, fQIO_ADDRFROM_PASSIVE, &sock->addr) < 0) {
     atomic_store(&sock->io.k, IO_SOCK_UNSPECIFIED);
     return gab_vmpush(gab_thisvm(gab), gab_err,
                       gab_string(gab, "Invalid address")),
@@ -1063,7 +1063,7 @@ union gab_value_pair complete_sslsockbind(struct gab_triple gab,
                                           const char *hostname, gab_int port,
                                           gab_value cert, gab_value pkey) {
 
-  if (qio_addrfrom(hostname, port, &sock->addr) < 0) {
+  if (qio_addrfrom(hostname, port, fQIO_ADDRFROM_PASSIVE, &sock->addr) < 0) {
     atomic_store(&sock->io.k, IO_SOCK_UNSPECIFIED);
     return gab_vmpush(gab_thisvm(gab), gab_err,
                       gab_string(gab, "Invalid address")),
@@ -1103,7 +1103,7 @@ union gab_value_pair resume_sockconnect(struct gab_triple gab,
 union gab_value_pair complete_sockconnect(struct gab_triple gab,
                                           struct gab_sock *sock,
                                           const char *hostname, gab_int port) {
-  if (qio_addrfrom(hostname, port, &sock->addr) < 0) {
+  if (qio_addrfrom(hostname, port, 0, &sock->addr) < 0) {
     atomic_store(&sock->io.k, IO_SOCK_UNSPECIFIED);
     return gab_vmpush(gab_thisvm(gab), gab_err,
                       gab_string(gab, "Invalid address")),
@@ -1439,7 +1439,7 @@ union gab_value_pair complete_sslsockconnect(struct gab_triple gab,
                                              struct gab_ssl_sock *sock,
                                              const char *hostname,
                                              gab_int port) {
-  if (qio_addrfrom(hostname, port, &sock->addr) < 0) {
+  if (qio_addrfrom(hostname, port, 0, &sock->addr) < 0) {
     // When the connect, fails, reset the socket
     atomic_store(&sock->io.k, IO_SOCK_SSLUNSPECIFIED);
     return gab_vmpush(gab_thisvm(gab), gab_err,

@@ -1,4 +1,3 @@
-spec\t := spec:
 Streams := 'github.com/gab-language/cgab@0.1.7' .use 'Transducers'
 Ranges  := 'github.com/gab-language/cgab@0.1.7' .use 'Ranges'
 IO      := 'github.com/gab-language/cgab@0.1.7' .use 'Io'
@@ -732,7 +731,7 @@ re\d: .defcase {
 
     name := steps.collect([] Streams.mapfilter(x :: x.re\name))
 
-    path := so_far.push [name, ok, rest]
+    path := so_far.cons [name, ok, rest]
 
     result := ok
       .and regex\blank
@@ -832,7 +831,7 @@ to\spec\re: .def () :: RE\Atom.make(
   { })
 
 pat: .def(
-  spec\t
+  module
   (specs**) :: do
     pred := Strings.make('predicate:pat:' specs).to\message
 
@@ -865,7 +864,7 @@ pat: .def(
   end)
 
 cat: .def(
-  spec\t
+  module
   (specs**) :: do
     pred := Strings.make('predicate:cat:' specs).to\message
 
@@ -906,7 +905,7 @@ cat: .def(
   end)
 
 alt: .def(
-  spec\t
+  module
   (specs**) :: do
     (first rest*) := specs*
     pred := Strings.make('predicate:alt:' specs).to\message
@@ -939,7 +938,7 @@ alt: .def(
   end)
 
 *: .def(
-  spec\t
+  module
   (spec) :: do
     pred := Strings.make('predicate:*:' {} ':' spec).to\message
 
@@ -969,7 +968,7 @@ alt: .def(
   end)
 
 +: .def(
-  spec\t
+  module
   (spec) :: do
     pred := Strings.make('predicate:+:' {} ':' spec).to\message
 
@@ -1045,7 +1044,7 @@ protocol\predicate := (protocol*) :: do
         end
 
     spec\gen: ()
-      :: protocol.collect([] genit)
+      :: protocol.zip([] genit)
 
     spec\explain: () :: (protocol.len == 0)
         .and "[]"
@@ -1368,7 +1367,7 @@ spec\message\define:.defcase {
           |> Streams.map((valid spec value path) :: option:.make(valid!, spec value path))
           |> Streams.take 1
 
-        range:.make 100 .reduce([none:] all: xf)*
+        Ranges.make 100 .reduce([none:] all: xf)*
       end)
 
     spec\explain:.def(
@@ -1434,19 +1433,19 @@ spec\fits: .def(
 
 to\spec\option:.defcase {
   nil: err :: do
-    spec\t.alt(ok: err.or err:)    
+    module.alt(ok: err.or err:)    
   end
 }
 
 to\spec\option: .def err :: do
   value := self
-  spec\t.alt(
-    spec\t.cat(ok:, value),
+  module.alt(
+    module.cat(ok:, value),
     err.or err:,
   )
 end
 
-[spec\t] .defmodule {
+[module] .defmodule {
   nil:      nil\predicate,
   unknown:  unknown\predicate,
   int:      int\predicate,
@@ -1466,13 +1465,13 @@ end
   protocol: protocol\predicate,
   all:      and\predicate,
   any:      or\predicate,
-  option:   value :: spec\t.alt(
-                      'some' spec\t.cat('status' ok: 'value' value)
-                      'none' spec\t.cat('status' none:)
+  option:   value :: module.alt(
+                      'some' module.cat('status' ok: 'value' value)
+                      'none' module.cat('status' none:)
                     )
-  result:  (value err) :: spec\t.alt(
-                      'success' spec\t.cat('status' ok: 'value' value)
-                      'failure' spec\t.cat('status' err: 'message' err)
+  result:  (value err) :: module.alt(
+                      'success' module.cat('status' ok: 'value' value)
+                      'failure' module.cat('status' err: 'message' err)
                     )
   gt: (min) :: do
     gt\predicate := Strings.make('predicate:gt:' min).to\message
@@ -1534,5 +1533,3 @@ end
       .join("" xf)
   end
 }
-
-spec\t

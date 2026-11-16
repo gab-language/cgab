@@ -42,7 +42,7 @@ list\sort: .defcase {
     bigger := tail.filter(a :: f.(a) > f.(head)).sort
 
     smaller
-      .push head
+      .cons head
       .+ bigger
   end
 }

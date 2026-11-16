@@ -33,3 +33,5 @@ defclass: .def (fields*, cxtor, module) :: do
 # Return our 'class'
   self
 end
+
+to\message: .def (module.t, () :: self)

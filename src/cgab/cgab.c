@@ -1919,7 +1919,6 @@ const char *kind_strs[] = {
     [kGAB_FIBER] = "gab\\fiber",
     [kGAB_FIBER_OK] = "gab\\fiberok",
     [kGAB_FIBER_ERR] = "gab\\fibererr",
-    [kGAB_FIBER_KILLED] = "gab\\fiberkilled",
     [kGAB_FIBER_TERMINATED] = "gab\\fiberterminated",
     [kGAB_CHANNEL] = "gab\\channel",
     [kGAB_CHANNELCLOSED] = "gab\\channelclosed",
@@ -2476,7 +2475,6 @@ GAB_API union gab_value_pair gab_create(struct gab_create_argt args,
   eg->types[kGAB_FIBER] = gab_string(gab, tGAB_FIBER);
   eg->types[kGAB_FIBER_OK] = gab_string(gab, tGAB_FIBER);
   eg->types[kGAB_FIBER_ERR] = gab_string(gab, tGAB_FIBER);
-  eg->types[kGAB_FIBER_KILLED] = gab_string(gab, tGAB_FIBER);
   eg->types[kGAB_FIBER_TERMINATED] = gab_string(gab, tGAB_FIBER);
   eg->types[kGAB_CHANNEL] = gab_string(gab, tGAB_CHANNEL);
   eg->types[kGAB_CHANNELCLOSED] = gab_string(gab, tGAB_CHANNEL);
@@ -3619,11 +3617,6 @@ GAB_API gab_value gab_vspanicf(struct gab_triple gab, va_list va, gab_value fib,
   gab_assert(gab_reclen(rec) == 11,
              "Error record shall be constructed correctly");
 
-  if (fib != gab_cundefined) {
-    if (gab_valisfib(fib) && gab_valisfib(gab_fiblink(fib)))
-      gab_fibkill(gab_fiblink(fib));
-  }
-
   gab_gcunlock(gab);
 
   return rec;
@@ -4022,7 +4015,7 @@ GAB_API union gab_value_pair gab_use(struct gab_triple gab,
 
   if (!mod)
     return module
-               ? gab_panicf(gab, "Module (@) @:@ could not be found", mmod,
+               ? gab_panicf(gab, "Module @:@ could not be found",
                             gab_string(gab, package), gab_string(gab, module))
                : gab_panicf(gab, "Package @ could not be found",
                             gab_string(gab, package));
@@ -4046,37 +4039,6 @@ GAB_API union gab_value_pair gab_use(struct gab_triple gab,
 
   return (union gab_value_pair){{gab_ok, mmod}};
 }
-
-gab_value __gab_zip(struct gab_triple gab, gab_value chn, gab_value fib) {
-  v_gab_value res;
-  for (;;) {
-    gab_value pair[2] = {};
-
-    gab_value status =
-        gab_ntchntake(gab, chn, sizeof(pair) / sizeof(gab_value), pair);
-    switch (status) {
-    case gab_cinvalid:
-      v_gab_value_destroy(&res);
-      return status;
-    case gab_cundefined:
-      goto done;
-    default:
-      gab_assert(gab_valkind(status) == kGAB_NUMBER, "Should be number, not %d",
-                 gab_valkind(status));
-      gab_uint n = gab_valtou(status);
-      for (gab_uint i = 0; i < n; i++)
-        v_gab_value_push(&res, pair[0]);
-    }
-
-    if (gab_fibisdone(fib))
-      goto done;
-  }
-
-done:
-  gab_value rec = gab_record(gab, 2, res.len / 2, res.data, res.data + 1);
-  v_gab_value_destroy(&res);
-  return rec;
-};
 
 GAB_API union gab_value_pair gab_run(struct gab_triple gab,
                                      struct gab_run_argt args) {
@@ -4647,7 +4609,6 @@ GAB_INTERNAL uint64_t __gab_objsize(struct gab_obj *obj) {
   case kGAB_FIBER:
   case kGAB_FIBER_OK:
   case kGAB_FIBER_ERR:
-  case kGAB_FIBER_KILLED:
   case kGAB_FIBER_TERMINATED:
     return sizeof(struct gab_ofiber);
   case kGAB_NATIVE:
@@ -4815,7 +4776,6 @@ GAB_INTERNAL int64_t __gab_svalinspect(char **dest, uint64_t *n, gab_value self,
   case kGAB_FIBER:
   case kGAB_FIBER_OK:
   case kGAB_FIBER_ERR:
-  case kGAB_FIBER_KILLED:
   case kGAB_FIBER_TERMINATED: {
     struct gab_ofiber *fiber = GAB_VAL_TO_FIBER(self);
     return __gab_snprintf_through(dest, n, "<" tGAB_FIBER " %p>", fiber);
@@ -4893,7 +4853,6 @@ GAB_API void __gab_objdestroy(struct gab_triple gab, struct gab_obj *self) {
   case kGAB_FIBER:
   case kGAB_FIBER_OK:
   case kGAB_FIBER_ERR:
-  case kGAB_FIBER_KILLED:
   case kGAB_FIBER_TERMINATED: {
     struct gab_ofiber *fib = (struct gab_ofiber *)self;
 
@@ -7321,14 +7280,10 @@ GAB_INTERNAL uint8_t __gab_fibop(gab_value fiber) {
   return *f->vm.ip;
 }
 
-GAB_INTERNAL bool __gab_fibiskilled(gab_value fiber) {
-  gab_assert(gab_valisfib(fiber), "Invalid kind");
-  return atomic_load(&GAB_VAL_TO_FIBER(fiber)->header.kind) ==
-         kGAB_FIBER_KILLED;
-}
-
 GAB_INTERNAL bool __gab_fibxchg(gab_value fiber, enum gab_kind new_kind) {
   gab_assert(gab_valisfib(fiber), "Invalid kind");
+  gab_assert(new_kind >= kGAB_FIBER_OK && new_kind <= kGAB_FIBER_TERMINATED,
+             "");
 
   uint8_t old_kind = kGAB_FIBER;
   bool result = atomic_compare_exchange_strong(
@@ -7457,8 +7412,6 @@ GAB_INTERNAL union gab_value_pair __gab_fibresult(gab_value fiber) {
                    gab_valkind(fiber));
 
   switch (gab_valkind(fiber)) {
-  case kGAB_FIBER_KILLED:
-    return (union gab_value_pair){{gab_cundefined, fiber}};
   case kGAB_FIBER_TERMINATED:
     return (union gab_value_pair){{gab_cinvalid, fiber}};
   case kGAB_FIBER:
@@ -7562,11 +7515,6 @@ GAB_API gab_value gab_fiblink(gab_value f) {
   gab_precondition(gab_valisfib(f), "Invalid kind");
   struct gab_ofiber *fiber = GAB_VAL_TO_FIBER(f);
   return fiber->link;
-}
-
-GAB_API bool gab_fibkill(gab_value f) {
-  gab_precondition(gab_valisfib(f), "Invalid kind");
-  return __gab_fibxchg(f, kGAB_FIBER_KILLED);
 }
 
 GAB_API uint64_t gab_fibpush(gab_value f, uint8_t b) {
@@ -8531,7 +8479,6 @@ GAB_INTERNAL int64_t __gab_pprintw(gab_value val) {
   case kGAB_FIBER:
   case kGAB_FIBER_OK:
   case kGAB_FIBER_ERR:
-  case kGAB_FIBER_KILLED:
   case kGAB_FIBER_TERMINATED:
     return 11; // Needs to be updated to match
   default:
@@ -8615,9 +8562,7 @@ GAB_INTERNAL void __gab_pppushrec(v_gab_pprint *self, gab_value rec) {
 };
 
 GAB_INTERNAL void __gab_pppushchn(v_gab_pprint *self, gab_value chan) {
-  gab_precondition(gab_valkind(chan) == kGAB_CHANNEL ||
-                       gab_valkind(chan) == kGAB_CHANNELCLOSED,
-                   "Invalid kind");
+  gab_precondition(gab_valischn(chan), "Invalid kind");
 
   struct gab_ochannel *ch = GAB_VAL_TO_CHANNEL(chan);
   __gab_pppushkd(self, kPPRINT_INDENT, (union gab_pprint_d){'<'});
@@ -8628,9 +8573,7 @@ GAB_INTERNAL void __gab_pppushchn(v_gab_pprint *self, gab_value chan) {
 }
 
 GAB_INTERNAL void __gab_pppushfib(v_gab_pprint *self, gab_value fib) {
-  gab_precondition(gab_valkind(fib) >= kGAB_FIBER &&
-                       gab_valkind(fib) <= kGAB_FIBER_KILLED,
-                   "Invalid kind");
+  gab_precondition(gab_valisfib(fib), "Invalid kind");
 
   struct gab_ofiber *v = GAB_VAL_TO_FIBER(fib);
 
@@ -8759,7 +8702,6 @@ GAB_INTERNAL bool __gab_pptokify(v_gab_pprint *self, gab_value val) {
   case kGAB_FIBER:
   case kGAB_FIBER_OK:
   case kGAB_FIBER_ERR:
-  case kGAB_FIBER_KILLED:
   case kGAB_FIBER_TERMINATED:
     return __gab_pppushfib(self, val), false;
   case kGAB_CHANNEL:
@@ -12055,7 +11997,6 @@ GAB_INTERNAL void __gab_gcobjeachdo(struct gab_obj *obj,
   case kGAB_FIBER:
   case kGAB_FIBER_OK:
   case kGAB_FIBER_ERR:
-  case kGAB_FIBER_KILLED:
   case kGAB_FIBER_TERMINATED: {
     struct gab_ofiber *fib = (struct gab_ofiber *)obj;
 
@@ -13533,6 +13474,11 @@ extern void putcs(char *arg);
     if (__gab_unlikely(res.status == gab_err))                                 \
       VM_GIVEN(GAB_SEND_CACHE_SIZE, res.vresult);                              \
                                                                                \
+    if (__gab_unlikely(res.status == gab_cinvalid)) {                          \
+      __gab_fibxchg(FIBER(), kGAB_FIBER_TERMINATED);                           \
+      VM_GIVEN(GAB_SEND_CACHE_SIZE, res.vresult);                              \
+    }                                                                          \
+                                                                               \
     gab_assert(SP() >= before, "Fewer than zero values returned from native"); \
     uint64_t have = SP() - before;                                             \
                                                                                \
@@ -13891,8 +13837,10 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
       VM_YIELD(mod.vresult, GAB_SEND_CACHE_SIZE);                              \
     }                                                                          \
                                                                                \
-    if (mod.status != gab_ok)                                                  \
+    if (mod.status != gab_ok) {                                                \
+      __gab_fibxchg(FIBER(), kGAB_FIBER_ERR);                                  \
       VM_GIVEN(GAB_SEND_CACHE_SIZE, mod.vresult);                              \
+    }                                                                          \
                                                                                \
     DROP_N(have + FRAME_SIZE);                                                 \
                                                                                \
@@ -13972,13 +13920,29 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
     [[clang::musttail]] return OP_MONITOR_HANDLER(DISPATCH_ARGS());            \
   })
 
+//
+// When to kill linked fibers?
+//  - Fibers don't know that they have any links
+//  - Often, fibers spawn linked ones and then await them.
+//  - However, the spawned fibers can mark themselves as 'err'
+//    before they kill their link
+//  - This means that you don't receive a kill when you expect to.
+//  - I would like to guarantee that a linked fiber kills its parent
+//  - Can I keep fibers alive as long as they are linked-to?
+//  - That seems like it would introduce timing bugs (Although from gab code,
+//  you can only spawn fibers which are linked to yourself.)
+//
+
 #define VM_PANIC(dist, status, ...)                                            \
   ({                                                                           \
     STORE();                                                                   \
+                                                                               \
     if (!__gab_fibxchg(FIBER(), kGAB_FIBER_ERR))                               \
       return __gab_fibresult(FIBER());                                         \
+                                                                               \
     gab_value err =                                                            \
         __gab_panicstk(GAB(), VM(), VM()->fp, VM()->ip, status, __VA_ARGS__);  \
+                                                                               \
     VM_GIVEN(dist, err);                                                       \
   })
 
@@ -14751,12 +14715,12 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
  */
 // This can't use VM_TERM because that returns to OP_MONITOR
 CASE_CODE(MONITOR) {
+
   gab_assert(gab_fibisdone(FIBER()),
              "Fiber %p must be done if entering monitor on worker %i",
              gab_valtoo(FIBER()), GAB().wkid);
   gab_value channel = GAB_VAL_TO_FIBER(FIBER())->monitor;
 
-  gab_assert(!__gab_fibiskilled(FIBER()), "NOT HANDLED");
   if (!gab_valischn(channel))
     return __gab_fibresult(FIBER());
 
@@ -14803,6 +14767,11 @@ CASE_CODE(MONITOR) {
     RESET_REENTRANT();
     return __gab_fibresult(FIBER());
   default:
+    // flockfile(stderr);
+    // for (uint64_t i = 0; i < have; i++)
+    //   gab_fprintf(stderr, "$: $\n", gab_number(i), PEEK_N(have - i));
+    // funlockfile(stderr);
+
     gab_assert(gab_valkind(r) == kGAB_NUMBER,
                "Expected to yield a number token here, not %u", gab_valkind(r));
     /* The put succeeded, we must yield until it completes.*/

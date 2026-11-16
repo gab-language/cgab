@@ -109,7 +109,7 @@ Cells := repl\cell:.defclass(
   {
     cell\result: () :: do
       results := self.at(cell\result:).unwrap
-      self.cell\ok.then(() :: results.at(0).unwrap).or(results)
+      self.cell\ok.then(() :: results.at(0).unwrap_or nil:).or(results)
     end
     cell\view: (idx) :: do
       border_color := self.cell\ok .and (Colors.g) .or (Colors.r)

@@ -190,7 +190,7 @@ uri\port: .defspec {
                          ^^^^
   ```
   "
-  spec: s.string
+  spec: s.int
 }
 
 uri\username: .defspec {

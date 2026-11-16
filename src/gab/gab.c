@@ -240,14 +240,9 @@ void pop_and_printerr(struct gab_triple gab, gab_value fib) {
     if (nres == gab_ctimeout)
       continue;
 
-    assert(gab_valkind(nres) == kGAB_NUMBER);
+    // gab_fprintf(stderr, "$ $ $\n", results[0], results[1], results[2]);
 
-    // TODO:
-    // Collect monitored errors into a data structure.
-    // When we find the fiber which we are waiting for,
-    // we check if the error is itself, or within a subfiber.
-    // We can wait for the subfiber to come through on the channel
-    // if we find one.
+    assert(gab_valkind(nres) == kGAB_NUMBER);
 
     if (results[0] == gab_err) {
       gab_value *mem = calloc(gab_valtou(nres), sizeof(gab_value));
@@ -262,7 +257,6 @@ void pop_and_printerr(struct gab_triple gab, gab_value fib) {
         break;
 
       if (next != gab_cvalid) {
-        gab_assert(fib != next, "Next fiber can't be previous fiber");
         fib = next;
       }
     }
@@ -278,6 +272,8 @@ bool check_and_printerr(union gab_value_pair *res) {
 
   if (!_gab.eg)
     return false;
+
+  // gab_fprintf(stderr, "$ $\n", res->status, res->vresult);
 
   /* Runtime error */
   if (res->status == gab_err) {
