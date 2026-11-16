@@ -178,8 +178,5 @@ fb := Server
   .listen
 
 # Wait on our server so that we don't terminate as this script ends.
-(ok, fib) := fb.await
-'$ $'.sprintf(ok fib).println
-(ok fib) := fib.await
-'$ $'.sprintf(ok fib).println
+(ok, fib) := fb.await.unwrap
 

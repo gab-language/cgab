@@ -2095,7 +2095,6 @@ GAB_DYNLIB_NATIVE_FN(ui, run) {
   // TODO @ui: It might be better to *combine* these two.
   union gab_value_pair res = gab_asend(
       gab, (struct gab_send_argt){
-               .link = gab_thisfiber(gab),
                .message = gab_message(gab, mGAB_CALL),
                .receiver = gab_snative(gab, render_rec_name, render_rec_target),
                .len = 1,
@@ -2109,7 +2108,6 @@ GAB_DYNLIB_NATIVE_FN(ui, run) {
 
   res = gab_asend(
       gab, (struct gab_send_argt){
-               .link = gab_thisfiber(gab),
                .message = gab_message(gab, mGAB_CALL),
                .receiver = gab_snative(gab, event_rec_name, event_rec_target),
                .len = 1,

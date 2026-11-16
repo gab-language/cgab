@@ -381,7 +381,7 @@ struct gab_ofiber {
    *
    * Mostly just an (ok: <results> or err: <error>) tuple.
    */
-  gab_value link, monitor;
+  gab_value monitor;
 
   /*
    * The vm structure which contains the data for executing bytecode.
@@ -1576,11 +1576,6 @@ struct primitive msg_primitives[] = {
         .primitive = gab_primitive(OP_SEND_PRIMITIVE_FIBER),
     },
     {
-        .name = mGAB_MAKE "\\linked",
-        .message = tGAB_FIBER,
-        .primitive = gab_primitive(OP_SEND_PRIMITIVE_FIBER_LINKED),
-    },
-    {
         .name = mGAB_MAKE,
         .message = tGAB_RECORD,
         .primitive = gab_primitive(OP_SEND_PRIMITIVE_RECORD),
@@ -2739,7 +2734,6 @@ GAB_API union gab_value_pair gab_aexec(struct gab_triple gab,
     return main;
 
   return gab_arun(gab, (struct gab_run_argt){
-                           .link = args.link,
                            .monitor = args.monitor,
                            .main = main.vresult,
                            .len = args.len,
@@ -4064,7 +4058,6 @@ GAB_API union gab_value_pair gab_tarun(struct gab_triple gab, uint64_t tries,
     return (union gab_value_pair){.status = gab_cinvalid};
 
   gab_value fb = gab_fiber(gab, (struct gab_fiber_argt){
-                                    .link = args.link,
                                     .monitor = args.monitor,
                                     .message = gab_message(gab, mGAB_CALL),
                                     .receiver = args.main,
@@ -4133,7 +4126,6 @@ GAB_API union gab_value_pair gab_asend(struct gab_triple gab,
   gab.flags |= args.flags;
 
   gab_value fb = gab_fiber(gab, (struct gab_fiber_argt){
-                                    .link = args.link,
                                     .monitor = args.monitor,
                                     .message = args.message,
                                     .receiver = args.receiver,
@@ -7348,17 +7340,6 @@ GAB_API gab_value gab_fiber(struct gab_triple gab, struct gab_fiber_argt args) {
     memcpy(self->data + 2, args.argv, args.argc * sizeof(gab_value));
   }
 
-  if (args.link) {
-    if (args.link != gab_cundefined && args.link != gab_cundefined)
-      gab_precondition(
-          gab_valisfib(args.link),
-          "Expected fiber link to be a fiber or cinvalid/cundefined, not %u",
-          gab_valkind(args.link));
-    self->link = args.link;
-  } else {
-    self->link = gab_cundefined;
-  }
-
   if (args.monitor) {
     if (args.monitor != gab_cundefined)
       gab_precondition(gab_valischn(args.monitor),
@@ -7509,12 +7490,6 @@ GAB_API void *gab_fibmalloc(gab_value f, uint64_t n) {
   fiber->allocator.len += n;
   uint8_t *ptr = v_uint8_t_ref_at(&fiber->allocator, fiber->allocator.len - n);
   return ptr;
-}
-
-GAB_API gab_value gab_fiblink(gab_value f) {
-  gab_precondition(gab_valisfib(f), "Invalid kind");
-  struct gab_ofiber *fiber = GAB_VAL_TO_FIBER(f);
-  return fiber->link;
 }
 
 GAB_API uint64_t gab_fibpush(gab_value f, uint8_t b) {
@@ -12000,9 +11975,6 @@ GAB_INTERNAL void __gab_gcobjeachdo(struct gab_obj *obj,
   case kGAB_FIBER_TERMINATED: {
     struct gab_ofiber *fib = (struct gab_ofiber *)obj;
 
-    if (gab_valiso(fib->link))
-      fnc(gab, gab_valtoo(fib->link));
-
     if (gab_valiso(fib->monitor))
       fnc(gab, gab_valtoo(fib->monitor));
 
@@ -13662,7 +13634,6 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
     uint64_t argc = nargs;                                                     \
                                                                                \
     gab_value fb = gab_fiber(GAB(), (struct gab_fiber_argt){                   \
-                                        .link = lnk,                           \
                                         .monitor = mnitor,                     \
                                         .receiver = receiver,                  \
                                         .message = message,                    \
@@ -13919,19 +13890,6 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                "Fiber must be done if entering monitor");                      \
     [[clang::musttail]] return OP_MONITOR_HANDLER(DISPATCH_ARGS());            \
   })
-
-//
-// When to kill linked fibers?
-//  - Fibers don't know that they have any links
-//  - Often, fibers spawn linked ones and then await them.
-//  - However, the spawned fibers can mark themselves as 'err'
-//    before they kill their link
-//  - This means that you don't receive a kill when you expect to.
-//  - I would like to guarantee that a linked fiber kills its parent
-//  - Can I keep fibers alive as long as they are linked-to?
-//  - That seems like it would introduce timing bugs (Although from gab code,
-//  you can only spawn fibers which are linked to yourself.)
-//
 
 #define VM_PANIC(dist, status, ...)                                            \
   ({                                                                           \
@@ -15844,30 +15802,6 @@ CASE_CODE(SEND_PRIMITIVE_FIBER) {
   PANIC_GUARD_ISCHN_OR_UNDEF(monitor);
 
   MICRO_OP_FIBER(receiver, message, monitor, gab_cundefined, have - 4);
-
-  NEXT();
-}
-
-CASE_CODE(SEND_PRIMITIVE_FIBER_LINKED) {
-  gab_value *ks = READ_SENDCONSTANTS;
-
-  uint64_t have = HV();
-  uint64_t below_have = BELOW_HV();
-
-  SEND_GUARD_CACHED_RECEIVER_TYPE(PEEK_N(have));
-
-  NILPAD_GUARD_ARGS_GTE(3);
-
-  gab_value receiver = PEEK_N(have - 1);
-
-  gab_value message = PEEK_N(have - 2);
-
-  if (message == gab_nil)
-    message = gab_message(GAB(), mGAB_CALL);
-
-  PANIC_GUARD_KIND(message, kGAB_MESSAGE);
-
-  MICRO_OP_FIBER(receiver, message, gab_fibmonitor(FIBER()), FIBER(), have - 3);
 
   NEXT();
 }
