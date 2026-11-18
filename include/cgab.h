@@ -241,26 +241,15 @@
 #endif
 
 /*
- * Define how long the default busy-wait sleep should be.
+ * When workers have no work to do or their fibers are repeatedly yielding,
+ * we need to slow down the worker by sleeping it, such that we don't spin and take up 100% cpu.
+ * This value is scaled logarithmically based on how many times we've failed to make progress.
  *
- * At various points during execution, a cgab-owned thread may need to wait
- * for some external stimuli.
- *
- * For example, the global work channel has no values and a thread has no work
- * to do.
- *
- * In this case, the thread *could* spin forever in a for loop checking the
- * channel, but this burns a lot of CPU.
- *
- * This allows the user to configure a *sleep* at these points. This yields the
- * thread back to the scheduler, and allows some time to pass for the stimuli to
- * appear.
- *
- * Too big of a value, and we waste extra time waiting. Too small, and we
- * consume too much CPU.
+ * A value of zero would mean that the engine *never waits*, and spins forever
+ * using as much cpu as the os allows.
  */
 #ifndef cGAB_DEFAULT_WAIT_NS
-#define cGAB_DEFAULT_WAIT_NS 1
+#define cGAB_DEFAULT_WAIT_NS 50000
 #endif
 
 /*

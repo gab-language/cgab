@@ -659,10 +659,6 @@ struct gab_eg {
     // Unique thread identifier.
     thrd_t td;
 
-    // A work channel specific to this job. Useful for sending work to a
-    // specific job, instead of any available. TODO: Update this to be a queue
-    gab_value work_channel;
-
     // Local work queue. When work is taken from any work channel
     // (global or local), it is tracked in this queue. Once a fiber has
     // begun running in a job, *it may not migrate*. If it yields, it returns
@@ -670,13 +666,16 @@ struct gab_eg {
     q_gab_value internal_working_queue;
     q_gab_value_dyn internal_waiting_queue;
 
+    mtx_t external_waiting_queue_mtx;
+    q_gab_value_dyn external_waiting_queue;
+
     uint32_t running;
 
     // GC epoch.
     uint32_t epoch;
 
     // Backoff used by jb-workers.
-    uint32_t backoff, max_fiber_backoff;
+    uint32_t backoff, consecutive_yields;
 
     // Used by gab_gclock() to prevent collection while locked > 0.
     // Useful when allocating a lot of gab objects at once, and they
@@ -1935,9 +1934,6 @@ int32_t __gab_jbgc(void *data) {
   mtx_lock(&gab.eg->gc_mtx);
 
   while (gab_njobs(gab) > 0) {
-    // struct timespec ts = {.tv_nsec = 10000};
-    // int res = cnd_timedwait(&gab.eg->gc_cnd, &gab.eg->gc_mtx, &ts);
-
 #if cGAB_LOG_EG
     fprintf(stderr, "[GCWORKER] WAITING\n");
 #endif
@@ -2065,34 +2061,21 @@ GAB_INTERNAL enum __gab_jbstep_k __gab_jbstep(struct gab_triple gab,
   gab_fprintf(stderr, "($) TAKING\n", gab_number(gab.wkid));
 #endif
 
-  /*
-   * Pull a value from our specific work channel.
-   *
-   * If our working queue is empty, we wait IDLE_TRIES.
-   * If it isn't, don't waste cycles waiting.
-   */
-  gab_value fiber = gab_tchntake(gab, job->work_channel);
+    mtx_lock(&job->external_waiting_queue_mtx);
+    gab_value fiber = q_gab_value_dyn_pop(&job->external_waiting_queue);
+    mtx_unlock(&job->external_waiting_queue_mtx);
 
 #if cGAB_LOG_EG
   gab_fprintf(stdout, "\n($) local chntake result: $\n", gab_number(gab.wkid),
               fiber);
 #endif
 
-  // Terminate if requested.
-  // If the channel closed, terminate
-  if (fiber == gab_cinvalid || fiber == gab_cundefined)
-    return kGAB_JBSTEP_BAIL;
-
   // If we timed out, try to pull from the global work_channel
-  if (fiber == gab_ctimeout) {
+  if (fiber == gab_cinvalid) {
     if (mtx_trylock(&gab.eg->global_work_mtx) == thrd_success) {
       fiber = q_gab_value_dyn_pop(&gab.eg->global_work_queue);
 
       mtx_unlock(&gab.eg->global_work_mtx);
-
-      // If we didn't pull a value, correct fiber to be a timeout
-      if (fiber == gab_cinvalid)
-        fiber = gab_ctimeout;
     }
   }
 
@@ -2103,7 +2086,7 @@ GAB_INTERNAL enum __gab_jbstep_k __gab_jbstep(struct gab_triple gab,
 
   // If we successfully pulled a fiber, we need to push it to our internal
   // waiting queue.
-  if (fiber != gab_ctimeout) {
+  if (fiber != gab_cinvalid) {
     gab_assert(gab_valkind(fiber) == kGAB_FIBER,
                "Should have taken runnable fiber");
 
@@ -2134,14 +2117,11 @@ GAB_INTERNAL enum __gab_jbstep_k __gab_jbstep(struct gab_triple gab,
 
   // At this point, we are ready to try and make progress on a fiber.
 
-  // Logorithmic backoff here?
   if (q_gab_value_is_empty(&job->internal_working_queue))
     return gab_busywait(gab), kGAB_JBSTEP_NONE;
 
   // Peek at fiber to do on the queue.
   fiber = q_gab_value_peek(&job->internal_working_queue);
-
-  // TODO @cgab @bug: Check if the fiber has been killed?
 
   gab_assert(
       q_gab_value_peek(&job->internal_working_queue) == fiber,
@@ -2152,12 +2132,8 @@ GAB_INTERNAL enum __gab_jbstep_k __gab_jbstep(struct gab_triple gab,
   gab_fprintf(stdout, "($) EXECUTING $\n", gab_number(gab.wkid), fiber);
 #endif
 
-  // TODO @cgab @opt: Fibers should store their own backoff.
-  // When a fiber yields, we should increment its backoff.
-  // We don't want to actually sleep this thread, because
-  // it may have other non-backed-off work to do.
-  // Instead, we maybe send this fiber around through the queue again?
-  // Is it better to maintain a second queue of timers?
+  gab_assert(job->running == false,
+             "There is only one __gab_vmexec allowed on the c-stack at a time");
 
   job->running = true;
 
@@ -2186,16 +2162,15 @@ GAB_INTERNAL enum __gab_jbstep_k __gab_jbstep(struct gab_triple gab,
     uint32_t fiber_backoff = GAB_VAL_TO_FIBER(fiber)->backoff;
     gab_assert(fiber_backoff > 0, "Should have backoff in yielded fiber");
 
-    if (fiber_backoff > job->max_fiber_backoff)
-      job->max_fiber_backoff = fiber_backoff;
+    job->consecutive_yields++;
 
     break;
   // We completed the work. Nothing else to do.
   case gab_ok:
   case gab_err:
-    gab_assert(GAB_VAL_TO_FIBER(fiber)->backoff = 0,
+    gab_assert(GAB_VAL_TO_FIBER(fiber)->backoff == 0,
                "Done fiber should have zero backoff");
-    job->max_fiber_backoff = 0;
+    job->consecutive_yields = 0;
     gab_assert(gab_fibisdone(popped), "A valid fiber shall be done, not %d",
                gab_valkind(popped));
 
@@ -2203,7 +2178,7 @@ GAB_INTERNAL enum __gab_jbstep_k __gab_jbstep(struct gab_triple gab,
 
   // The worker is terminated.
   case gab_cinvalid:
-    gab_assert(GAB_VAL_TO_FIBER(fiber)->backoff = 0,
+    gab_assert(GAB_VAL_TO_FIBER(fiber)->backoff == 0,
                "Done fiber should have zero backoff");
     gab_assert(gab_fibisdone(popped), "A terminated fiber shall be done");
     return kGAB_JBSTEP_BAIL;
@@ -2212,7 +2187,10 @@ GAB_INTERNAL enum __gab_jbstep_k __gab_jbstep(struct gab_triple gab,
     gab_unreachable("Unhandled result.status value %s", gab_strdata(&str));
   }
 
-  return job->max_fiber_backoff ? kGAB_JBSTEP_NONE : kGAB_JBSTEP_STEP;
+  return job->consecutive_yields >=
+                 q_gab_value_len(&job->internal_working_queue)
+             ? kGAB_JBSTEP_NONE
+             : kGAB_JBSTEP_STEP;
 }
 
 GAB_INTERNAL void __gab_jbbail(struct gab_triple gab, struct gab_job *job) {
@@ -2284,7 +2262,8 @@ GAB_API uint64_t gab_egalive(struct gab_eg *eg) {
   return popcountl(sig.mask);
 }
 
-GAB_INTERNAL uint64_t __gab_calcbackoffns(uint32_t ntries) {
+GAB_INTERNAL uint64_t __gab_calcbackoffns(uint64_t scale_factor,
+                                          uint32_t ntries) {
   /*
    * Workers should back off if they repeatedly don't find fibers to execute.
    * If this backoff is exponential, then we may end up sleeping one of our
@@ -2306,35 +2285,37 @@ GAB_INTERNAL uint64_t __gab_calcbackoffns(uint32_t ntries) {
    * number of nano-seconds we need by multiplying by some factor.
    */
   gab_assert(ntries != 0, "Should never try to sleep with zero tries");
-  return 50000 * (31 - __builtin_clz(ntries));
-  // if (ntries == 0)
-  //   return 0;
-  //
-  // // Exponential ramp-up capped at 10 shifts (1024 * 5us = ~5.12 ms max)
-  // // Reaches max sleep in 10 failed tries instead of 262,144 tries.
-  // uint32_t shift = ntries > 10 ? 10 : ntries;
-  // return 5000ULL << shift; // 10us, 20us, 40us, ..., capped at 5.12ms
+  return scale_factor * (31 - __builtin_clz(ntries));
 }
 
 void __gab_jbcndwait(struct gab_triple gab, struct gab_job *job) {
+  if (!gab.eg->wait)
+    return;
+
   mtx_lock(&gab.eg->global_work_mtx);
 
-  uint32_t backoff = job->max_fiber_backoff > job->backoff
-                         ? job->max_fiber_backoff
-                         : job->backoff;
+  // Now that we have the lock, we have to be sure that no new work was
+  // published since we last checked.
+  if (!q_gab_value_dyn_is_empty(&gab.eg->global_work_queue)) {
+    job->backoff = 0;
+    mtx_unlock(&gab.eg->global_work_mtx);
+    return;
+  }
 
   struct timespec ts;
   timespec_get(&ts, TIME_UTC);
 
-  uint64_t total_nsec = (uint64_t)ts.tv_nsec + __gab_calcbackoffns(backoff);
+  uint64_t sleeptime_nsec = __gab_calcbackoffns(gab.eg->wait, job->backoff);
+
+  uint64_t total_nsec = (uint64_t)ts.tv_nsec + sleeptime_nsec;
   ts.tv_sec += total_nsec / 1000000000ULL;
   ts.tv_nsec = total_nsec % 1000000000ULL;
 
   cnd_timedwait(&gab.eg->global_work_cnd, &gab.eg->global_work_mtx, &ts);
 
 #if cGAB_LOG_EG
-  fprintf(stderr, "(%i) BACKOFF %u => %luns => %s\n", gab.wkid, backoff,
-          ts.tv_nsec, res == thrd_timedout ? "timeout" : "success");
+  fprintf(stderr, "(%i) BACKOFF %u => %luns => %s\n", gab.wkid, job->backoff,
+          sleeptime_nsec, res == thrd_timedout ? "timeout" : "success");
 #endif
 
   mtx_unlock(&gab.eg->global_work_mtx);
@@ -2423,10 +2404,9 @@ GAB_INTERNAL bool __gab_job(struct gab_triple gab, struct gab_job *job,
   job->nlocked = 0;
   q_gab_value_create(&job->internal_working_queue, 32);
   q_gab_value_dyn_create(&job->internal_waiting_queue, 32);
+  q_gab_value_dyn_create(&job->external_waiting_queue, 32);
 
-  job->work_channel = gab_channel(gab);
-  gab_iref(gab, job->work_channel);
-  gab_egkeep(gab.eg, job->work_channel);
+  mtx_init(&job->external_waiting_queue_mtx, mtx_plain);
 
   if (fiber != gab_cundefined) {
 #if cGAB_LOG_EG
@@ -2534,8 +2514,6 @@ GAB_API union gab_value_pair gab_create(struct gab_create_argt args,
   gab_negkeep(gab.eg, kGAB_NKINDS, eg->types);
 
   atomic_init(&eg->messages, gab_erecord(gab));
-
-  // eg->work_channel = gab_iref(gab, gab_channel(gab));
 
   int nroots = 0;
 
@@ -2665,7 +2643,6 @@ GAB_API void gab_destroy(struct gab_triple gab) {
   while (gab_njobs(gab) > 1)
     gab_busywait(gab);
 
-  // gab_dref(gab, gab.eg->work_channel);
   gab_ndref(gab, 1, gab.eg->scratch.len, gab.eg->scratch.data);
 
   atomic_store(&gab.eg->messages, gab_cinvalid);
@@ -3835,6 +3812,8 @@ GAB_API union gab_value_pair gab_use(struct gab_triple gab,
     if (cache != gab_cundefined)
       continue;
 
+    // TODO @cgab @bug: Loaders may spawn fibers, and thus yield.
+    // Is it a bug to have multiple vm_exec's on the c stack at once?
     union gab_value_pair result = curr->resource->loader(
         gab, curr->path, args.len + 1, env_sargv, env_vargv);
 
@@ -3891,17 +3870,17 @@ GAB_API union gab_value_pair gab_asend(struct gab_triple gab,
                                     : (union gab_value_pair){{gab_cinvalid}};
 
 #if cGAB_LOG_EG
-#endif
     gab_fprintf(stderr, "($) PIN $ TO $\n", gab_number(gab.wkid), fb,
                 gab_number(wkid));
+#endif
 
-    if (gab.wkid == wkid)
+    if (gab.wkid == wkid) {
       q_gab_value_dyn_push(&gab.eg->jobs[wkid].internal_waiting_queue, fb);
-    else
-      // TODO @cgab @bug: These chnputs block, which is problematic.
-      // I should really maybe have a queue for this.
-      // These potentially block callers annoyingly long
-      gab_chnput(gab, gab.eg->jobs[wkid].work_channel, fb);
+    } else {
+      mtx_lock(&gab.eg->jobs[wkid].external_waiting_queue_mtx);
+      q_gab_value_dyn_push(&gab.eg->jobs[wkid].external_waiting_queue, fb);
+      mtx_unlock(&gab.eg->jobs[wkid].external_waiting_queue_mtx);
+    }
 
   } else if (!__gab_jbspawn(gab, fb)) {
     __gab_egqfib(gab, fb);
@@ -12386,6 +12365,7 @@ static handler handlers[] = {
       break;                                                                   \
     case sGAB_TERM:                                                            \
       STORE_SP();                                                              \
+      RESET_YIELDED();                                                         \
       VM_TERM(dist);                                                           \
     default:                                                                   \
       break;                                                                   \
@@ -14431,8 +14411,10 @@ CASE_CODE(MONITOR) {
              gab_valtoo(FIBER()), GAB().wkid);
   gab_value channel = GAB_VAL_TO_FIBER(FIBER())->monitor;
 
-  if (!gab_valischn(channel))
+  if (!gab_valischn(channel)) {
+    RESET_YIELDED();
     return __gab_fibresult(FIBER());
+  }
 
   if (gab_sigwaiting(GAB()))
     switch (gab_yield(GAB())) {
@@ -14443,6 +14425,7 @@ CASE_CODE(MONITOR) {
       break;
     case sGAB_TERM:
       STORE_SP();
+      RESET_YIELDED();
       return __gab_fibresult(FIBER());
     default:
       break;
