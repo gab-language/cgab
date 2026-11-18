@@ -2306,7 +2306,7 @@ GAB_INTERNAL uint64_t __gab_calcbackoffns(uint32_t ntries) {
    * number of nano-seconds we need by multiplying by some factor.
    */
   gab_assert(ntries != 0, "Should never try to sleep with zero tries");
-  return 250000 * (31 - __builtin_clz(ntries));
+  return 50000 * (31 - __builtin_clz(ntries));
   // if (ntries == 0)
   //   return 0;
   //
@@ -2323,10 +2323,14 @@ void __gab_jbcndwait(struct gab_triple gab, struct gab_job *job) {
                          ? job->max_fiber_backoff
                          : job->backoff;
 
-  struct timespec ts = {.tv_nsec = __gab_calcbackoffns(backoff)};
+  struct timespec ts;
+  timespec_get(&ts, TIME_UTC);
 
-  int res =
-      cnd_timedwait(&gab.eg->global_work_cnd, &gab.eg->global_work_mtx, &ts);
+  uint64_t total_nsec = (uint64_t)ts.tv_nsec + __gab_calcbackoffns(backoff);
+  ts.tv_sec += total_nsec / 1000000000ULL;
+  ts.tv_nsec = total_nsec % 1000000000ULL;
+
+  cnd_timedwait(&gab.eg->global_work_cnd, &gab.eg->global_work_mtx, &ts);
 
 #if cGAB_LOG_EG
   fprintf(stderr, "(%i) BACKOFF %u => %luns => %s\n", gab.wkid, backoff,
