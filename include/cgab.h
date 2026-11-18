@@ -2150,7 +2150,7 @@ struct gab_run_argt {
   /**
    * The main block to run.
    */
-  gab_value main, link, monitor;
+  gab_value main, monitor;
   /**
    * The number of arguments passed to the main block.
    */
@@ -2164,56 +2164,6 @@ struct gab_run_argt {
    */
   uint32_t flags;
 };
-
-/**
- * @brief Call a block. Under the hood, this creates and queues a fiber, then
- * block the caller until that fiber is completed.
- * @see struct gab_run_argt
- *
- * If run is without c-api level error
- *  - status:  gab_cvalid
- *  - NOTE: The *gab* code may return an error. The heap-allocated result
- *    will begin with either the message gab_ok or gab_err to indicate result.
- * Else, the pair result will be:
- *  On yield (ie, a fiber queue or channel timeout)
- *     - status: gab_ctimeout
- *  On terminate (ie, a run is cancelled with sGAB_TERM)
- *     - status: gab_cinvalid
- *     - vresult: gab_record representing error (location *where* terminated)
- *
- * @param  gab The triple.
- * @param args The arguments.
- * @return A heap-allocated slice of values returned by the fiber.
- */
-GAB_API union gab_value_pair gab_run(struct gab_triple gab,
-                                     struct gab_run_argt args);
-
-/**
- * @brief Asynchronously call a block. This will create and queue a fiber,
- * returning a handle to the fiber.
- * @see struct gab_run_argt
- *
- * @param  gab The triple.
- * @param args The arguments.
- * @return The fiber that was queued.
- */
-GAB_API union gab_value_pair gab_arun(struct gab_triple gab,
-                                      struct gab_run_argt args);
-
-/**
- * @brief Asynchronously call a block. This will create and queue a fiber -
- * but may timeout. The tiemout only applies to the *queueing* of the fiber.
- * @see struct gab_run_argt
- *
- * @param  gab The triple.
- * @param args The arguments.
- * @return The fiber that was queued.
- */
-GAB_API union gab_value_pair gab_tarun(struct gab_triple gab, uint64_t tries,
-                                       struct gab_run_argt args);
-
-GAB_API union gab_value_pair gab_srun(struct gab_triple gab,
-                                      struct gab_run_argt args);
 
 /**
  * @class gab_send_argt
@@ -2318,6 +2268,10 @@ struct gab_exec_argt {
    * Optional flags for compilation AND execution.
    */
   uint32_t flags;
+  /**
+   * A bitmask which identifies the jobs which are allowed to take this job.
+   */
+  int32_t pinmask;
 };
 
 /**
@@ -2467,12 +2421,6 @@ GAB_API gab_value gab_type(struct gab_triple gab, enum gab_kind kind);
  */
 GAB_API union gab_value_pair gab_panicf(struct gab_triple gab, const char *fmt,
                                         ...);
-
-/**
- * @brief Convert a gab_record error (as produced by a call to gab_build,
- * gab_compile, gab_run, etc). Into a c-string.
- */
-GAB_API const char *gab_errtocs(struct gab_triple gab, gab_value err);
 
 /**
  * @brief Construct an error for returning from a native message send.

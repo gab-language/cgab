@@ -351,7 +351,7 @@ struct gab_ofiber {
   struct gab_obj header;
 
   /* Flags copied from the gab-triple when this fiber was created. */
-  uint32_t flags;
+  uint32_t flags, backoff;
 
   /* This value is managed by native-c functions that yield back to the
    * scheduler so that they don't block. It is what notifies said function that
@@ -633,12 +633,13 @@ struct gab_eg {
   // Used to check inline caches.
   _Atomic uint64_t messages_epoch;
 
-  // The global work queue, where jobs push fibers to other jobs.
-  gab_value work_channel;
+  mtx_t global_work_mtx;
+  cnd_t global_work_cnd;
+  q_gab_value_dyn global_work_queue;
 
+  // Both of these are protected by the GC mtx.
   // Intern table of shapes.
   d_shapes shapes;
-
   // Intern table of strings.
   d_strings strings;
 
@@ -659,15 +660,15 @@ struct gab_eg {
     thrd_t td;
 
     // A work channel specific to this job. Useful for sending work to a
-    // specific job, instead of any available.
+    // specific job, instead of any available. TODO: Update this to be a queue
     gab_value work_channel;
 
     // Local work queue. When work is taken from any work channel
     // (global or local), it is tracked in this queue. Once a fiber has
     // begun running in a job, *it may not migrate*. If it yields, it returns
     // to this queue.
-    q_gab_value working_queue;
-    q_gab_value_dyn waiting_queue;
+    q_gab_value internal_working_queue;
+    q_gab_value_dyn internal_waiting_queue;
 
     uint32_t running;
 
@@ -675,7 +676,7 @@ struct gab_eg {
     uint32_t epoch;
 
     // Backoff used by jb-workers.
-    uint32_t backoff;
+    uint32_t backoff, max_fiber_backoff;
 
     // Used by gab_gclock() to prevent collection while locked > 0.
     // Useful when allocating a lot of gab objects at once, and they
@@ -2029,9 +2030,6 @@ int32_t __gab_jbgc(void *data) {
  */
 GAB_INTERNAL bool __gab_jbisrunning(struct gab_triple gab,
                                     struct gab_job *job) {
-  if (q_gab_value_is_empty(&job->working_queue))
-    return false;
-
   return job->running;
 }
 
@@ -2085,52 +2083,68 @@ GAB_INTERNAL enum __gab_jbstep_k __gab_jbstep(struct gab_triple gab,
   if (fiber == gab_cinvalid || fiber == gab_cundefined)
     return kGAB_JBSTEP_BAIL;
 
-  // If we timed out, pull from the global work_channel
-  if (fiber == gab_ctimeout)
-    fiber = gab_tchntake(gab, gab.eg->work_channel);
+  // If we timed out, try to pull from the global work_channel
+  if (fiber == gab_ctimeout) {
+    if (mtx_trylock(&gab.eg->global_work_mtx) == thrd_success) {
+      fiber = q_gab_value_dyn_pop(&gab.eg->global_work_queue);
 
-  // Terminate if requested.
-  // If the channel closed, terminate
-  if (fiber == gab_cinvalid || fiber == gab_cundefined)
-    return kGAB_JBSTEP_BAIL;
+      mtx_unlock(&gab.eg->global_work_mtx);
+
+      // If we didn't pull a value, correct fiber to be a timeout
+      if (fiber == gab_cinvalid)
+        fiber = gab_ctimeout;
+    }
+  }
 
 #if cGAB_LOG_EG
   gab_fprintf(stderr, "\n($) global chntake result: $\n", gab_number(gab.wkid),
               fiber);
 #endif
 
-  if (fiber != gab_ctimeout)              // The chntake succeeded
-    if (gab_valkind(fiber) == kGAB_FIBER) // A runnable fiber was found
-      if (!q_gab_value_dyn_push(&job->waiting_queue, fiber))
-        gab_unreachable("Shall not fail to append fiber to waiting queue.");
+  // If we successfully pulled a fiber, we need to push it to our internal
+  // waiting queue.
+  if (fiber != gab_ctimeout) {
+    gab_assert(gab_valkind(fiber) == kGAB_FIBER,
+               "Should have taken runnable fiber");
 
-  if (!q_gab_value_is_full(&job->working_queue)) {
-    fiber = q_gab_value_dyn_pop(&job->waiting_queue);
+    if (!q_gab_value_dyn_push(&job->internal_waiting_queue, fiber))
+      gab_unreachable("Shall not fail to append fiber to waiting queue.");
+  }
+
+  // Our internal working queue is a queue which can fill up.
+  // If it isn't full yet, try to transfer a fiber from our waiting queue
+  // to our working queue.
+  if (!q_gab_value_is_full(&job->internal_working_queue)) {
+    fiber = q_gab_value_dyn_pop(&job->internal_waiting_queue);
     // TODO @cgab @bug: Properly handle these lifetimes.
     // gab_dref(gab, fiber);
 
     if (fiber != gab_cinvalid) {
+      gab_assert(gab_valkind(fiber) == kGAB_FIBER,
+                 "Should have taken runnable fiber");
 #if cGAB_LOG_EG
       gab_fprintf(stderr, "($) TRANSFER $ WAITING => WORKING\n",
                   gab_number(gab.wkid), fiber);
 #endif
 
-      if (!q_gab_value_push(&job->working_queue, fiber))
-        gab_unreachable("May not fail to push to working queue.");
+      if (!q_gab_value_push(&job->internal_working_queue, fiber))
+        gab_unreachable("Shall not fail to push to working queue.");
     }
   }
 
+  // At this point, we are ready to try and make progress on a fiber.
+
   // Logorithmic backoff here?
-  if (q_gab_value_is_empty(&job->working_queue))
+  if (q_gab_value_is_empty(&job->internal_working_queue))
     return gab_busywait(gab), kGAB_JBSTEP_NONE;
 
-  // Peek at job to do on the queue.
-  fiber = q_gab_value_peek(&job->working_queue);
+  // Peek at fiber to do on the queue.
+  fiber = q_gab_value_peek(&job->internal_working_queue);
 
   // TODO @cgab @bug: Check if the fiber has been killed?
 
   gab_assert(
-      q_gab_value_peek(&job->working_queue) == fiber,
+      q_gab_value_peek(&job->internal_working_queue) == fiber,
       "(%i) The fiber about to be run shall be at the front of the queue.",
       gab.wkid);
 
@@ -2152,40 +2166,45 @@ GAB_INTERNAL enum __gab_jbstep_k __gab_jbstep(struct gab_triple gab,
 
   job->running = false;
 
-#if cGAB_LOG_EG
-  gab_fprintf(stdout, "($) EXECUTED: $ -> $\n", gab_number(gab.wkid), fiber,
-              res.status);
-
-  if (res.status == gab_ctimeout) {
-    fprintf(stdout, "(%i) TIMED OUT FROM %s\n", gab.wkid,
-            gab_opcode_names[__gab_fibop(popped)]);
-  }
-#endif
-
   // We did work - pop it off the queue now.
-  gab_value popped = q_gab_value_pop(&job->working_queue);
+  gab_value popped = q_gab_value_pop(&job->internal_working_queue);
   gab_assert(fiber == popped, "The popped fiber shall match the fiber we ran "
                               "off the front of the queue.");
+
+#if cGAB_LOG_EG
+  gab_fprintf(stdout, "($) EXECUTED: $ -> $ $\n", gab_number(gab.wkid), fiber,
+              res.status, gab_number(GAB_VAL_TO_FIBER(fiber)->backoff));
+#endif
 
   switch (res.status) {
   case gab_ctimeout:
     // We did not complete the work. Push back onto our queue.
-    if (!q_gab_value_push(&job->working_queue, fiber))
+    if (!q_gab_value_push(&job->internal_working_queue, fiber))
       gab_unreachable(
           "There is guaranteed to be space for the fiber in this codepath.");
+
+    uint32_t fiber_backoff = GAB_VAL_TO_FIBER(fiber)->backoff;
+    gab_assert(fiber_backoff > 0, "Should have backoff in yielded fiber");
+
+    if (fiber_backoff > job->max_fiber_backoff)
+      job->max_fiber_backoff = fiber_backoff;
+
     break;
   // We completed the work. Nothing else to do.
   case gab_ok:
   case gab_err:
+    gab_assert(GAB_VAL_TO_FIBER(fiber)->backoff = 0,
+               "Done fiber should have zero backoff");
+    job->max_fiber_backoff = 0;
     gab_assert(gab_fibisdone(popped), "A valid fiber shall be done, not %d",
                gab_valkind(popped));
 
     break;
 
-  // The worker is killed.
-  case gab_cundefined:
   // The worker is terminated.
   case gab_cinvalid:
+    gab_assert(GAB_VAL_TO_FIBER(fiber)->backoff = 0,
+               "Done fiber should have zero backoff");
     gab_assert(gab_fibisdone(popped), "A terminated fiber shall be done");
     return kGAB_JBSTEP_BAIL;
   default:
@@ -2193,8 +2212,7 @@ GAB_INTERNAL enum __gab_jbstep_k __gab_jbstep(struct gab_triple gab,
     gab_unreachable("Unhandled result.status value %s", gab_strdata(&str));
   }
 
-  // We successfuly took a step towards progress
-  return kGAB_JBSTEP_STEP;
+  return job->max_fiber_backoff ? kGAB_JBSTEP_NONE : kGAB_JBSTEP_STEP;
 }
 
 GAB_INTERNAL void __gab_jbbail(struct gab_triple gab, struct gab_job *job) {
@@ -2219,8 +2237,8 @@ GAB_INTERNAL void __gab_jbbail(struct gab_triple gab, struct gab_job *job) {
     }
 
 bail:
-  while (!q_gab_value_is_empty(&job->working_queue)) {
-    gab_value fiber = q_gab_value_peek(&job->working_queue);
+  while (!q_gab_value_is_empty(&job->internal_working_queue)) {
+    gab_value fiber = q_gab_value_peek(&job->internal_working_queue);
 
     gab_assert(gab_sigwaiting(gab), "While bailing, there shall be a sGAB_TERM "
                                     "signal waiting for this worker");
@@ -2241,7 +2259,7 @@ bail:
     gab_assert(gab_fibisdone(fiber), "A terminated fiber shall be done");
 
     // Truly pop off the fiber now.
-    gab_value popped = q_gab_value_pop(&job->working_queue);
+    gab_value popped = q_gab_value_pop(&job->internal_working_queue);
 
     gab_assert(job->locked == 0,
                "The worker shall have a balanced 'lock' value of 0 when "
@@ -2249,7 +2267,7 @@ bail:
                job->locked, gab_opcode_names[*gab_fibvm(popped)->ip]);
   }
 
-  gab_assert(q_gab_value_is_empty(&job->working_queue),
+  gab_assert(q_gab_value_is_empty(&job->internal_working_queue),
              "The queue shall be empty once all fibers have bailed");
 
   gab_assert(
@@ -2287,7 +2305,35 @@ GAB_INTERNAL uint64_t __gab_calcbackoffns(uint32_t ntries) {
    * Now we have a logorithmically increasing integer. Just scale that up to the
    * number of nano-seconds we need by multiplying by some factor.
    */
-  return 100000 * (31 - __builtin_clz(ntries));
+  gab_assert(ntries != 0, "Should never try to sleep with zero tries");
+  return 250000 * (31 - __builtin_clz(ntries));
+  // if (ntries == 0)
+  //   return 0;
+  //
+  // // Exponential ramp-up capped at 10 shifts (1024 * 5us = ~5.12 ms max)
+  // // Reaches max sleep in 10 failed tries instead of 262,144 tries.
+  // uint32_t shift = ntries > 10 ? 10 : ntries;
+  // return 5000ULL << shift; // 10us, 20us, 40us, ..., capped at 5.12ms
+}
+
+void __gab_jbcndwait(struct gab_triple gab, struct gab_job *job) {
+  mtx_lock(&gab.eg->global_work_mtx);
+
+  uint32_t backoff = job->max_fiber_backoff > job->backoff
+                         ? job->max_fiber_backoff
+                         : job->backoff;
+
+  struct timespec ts = {.tv_nsec = __gab_calcbackoffns(backoff)};
+
+  int res =
+      cnd_timedwait(&gab.eg->global_work_cnd, &gab.eg->global_work_mtx, &ts);
+
+#if cGAB_LOG_EG
+  fprintf(stderr, "(%i) BACKOFF %u => %luns => %s\n", gab.wkid, backoff,
+          ts.tv_nsec, res == thrd_timedout ? "timeout" : "success");
+#endif
+
+  mtx_unlock(&gab.eg->global_work_mtx);
 }
 
 int32_t __gab_jbworker(void *data) {
@@ -2314,7 +2360,7 @@ int32_t __gab_jbworker(void *data) {
   // want close to a millisecond.
   while ((res = __gab_jbstep(gab, job)))
     if ((job->backoff = (job->backoff + 1) * (res == kGAB_JBSTEP_NONE)))
-      thrd_yield();
+      __gab_jbcndwait(gab, job);
 
   // if ((job->backoff = (job->backoff + 1) * (res == kGAB_JBSTEP_NONE)))
   //   thrd_sleep(&(const struct timespec){.tv_nsec = __gab_calcbackoffns(
@@ -2371,8 +2417,8 @@ GAB_INTERNAL bool __gab_job(struct gab_triple gab, struct gab_job *job,
 
   job->locked = 0;
   job->nlocked = 0;
-  q_gab_value_create(&job->working_queue, 32);
-  q_gab_value_dyn_create(&job->waiting_queue, 32);
+  q_gab_value_create(&job->internal_working_queue, 32);
+  q_gab_value_dyn_create(&job->internal_waiting_queue, 32);
 
   job->work_channel = gab_channel(gab);
   gab_iref(gab, job->work_channel);
@@ -2382,7 +2428,7 @@ GAB_INTERNAL bool __gab_job(struct gab_triple gab, struct gab_job *job,
 #if cGAB_LOG_EG
     gab_fprintf(stderr, "($) SPAWN $\n", gab_number(gab.wkid), fiber);
 #endif
-    if (!q_gab_value_push(&job->working_queue, fiber))
+    if (!q_gab_value_push(&job->internal_working_queue, fiber))
       gab_unreachable("The queue shall always have space in this codepath");
   }
 
@@ -2429,7 +2475,12 @@ GAB_API union gab_value_pair gab_create(struct gab_create_argt args,
 
   mtx_init(&eg->sources_mtx, mtx_plain);
   mtx_init(&eg->gc_mtx, mtx_plain);
+  mtx_init(&eg->global_work_mtx, mtx_plain);
   mtx_init(&eg->modules_mtx, mtx_plain);
+
+  cnd_init(&eg->global_work_cnd);
+
+  q_gab_value_dyn_create(&eg->global_work_queue, 64);
 
   d_gab_src_create(&eg->sources, 8);
   d_strings_create(&eg->strings, 8);
@@ -2480,7 +2531,7 @@ GAB_API union gab_value_pair gab_create(struct gab_create_argt args,
 
   atomic_init(&eg->messages, gab_erecord(gab));
 
-  eg->work_channel = gab_iref(gab, gab_channel(gab));
+  // eg->work_channel = gab_iref(gab, gab_channel(gab));
 
   int nroots = 0;
 
@@ -2610,7 +2661,7 @@ GAB_API void gab_destroy(struct gab_triple gab) {
   while (gab_njobs(gab) > 1)
     gab_busywait(gab);
 
-  gab_dref(gab, gab.eg->work_channel);
+  // gab_dref(gab, gab.eg->work_channel);
   gab_ndref(gab, 1, gab.eg->scratch.len, gab.eg->scratch.data);
 
   atomic_store(&gab.eg->messages, gab_cinvalid);
@@ -2733,12 +2784,14 @@ GAB_API union gab_value_pair gab_aexec(struct gab_triple gab,
   if (gab.flags & fGAB_BUILD_CHECK)
     return main;
 
-  return gab_arun(gab, (struct gab_run_argt){
-                           .monitor = args.monitor,
-                           .main = main.vresult,
-                           .len = args.len,
-                           .argv = args.vargv,
-                       });
+  return gab_asend(gab, (struct gab_send_argt){
+                            .pinmask = args.pinmask,
+                            .monitor = args.monitor,
+                            .message = gab_message(gab, mGAB_CALL),
+                            .receiver = main.vresult,
+                            .len = args.len,
+                            .argv = args.vargv,
+                        });
 }
 
 GAB_API union gab_value_pair gab_exec(struct gab_triple gab,
@@ -2800,31 +2853,64 @@ GAB_INTERNAL gab_value __gab_chnwaitmatches(struct gab_triple gab, gab_value tk,
 GAB_INTERNAL bool __gab_bchnabandon(struct gab_triple gab, gab_value c,
                                     gab_value tk);
 
+/*
+ * Internally queue a fiber for execution. The following avenues are tried:
+ *
+ * - Append to local working queue.
+ * - Append to global waiting queue.
+ *
+ *
+ */
 GAB_INTERNAL void __gab_egqfib(struct gab_triple gab, gab_value fib) {
-  gab_iref(gab, fib);
+  struct gab_job *jb = gab.eg->jobs + gab.wkid;
 
-  gab_value qres = gab_untchnput(gab, gab.eg->work_channel, 1, &fib);
-
-  // We succeeded to put.
-  if (gab_valkind(qres) == kGAB_NUMBER) {
-    if (__gab_chnwaitmatches(gab, qres, gab.eg->work_channel, 1000) ==
-        gab_cvalid)
-      return;
-
-    if (!__gab_bchnabandon(gab, gab.eg->work_channel, qres))
-      return;
+  /*
+   * A quick shortcut is to just immediately push this fiber into our local
+   * working queue.
+   *
+   * We *should* be able to do this until the working queue is full, but because
+   * we limit ourselves to only one vm_exec on the stack at a time, gab_fibawait
+   * ends up just blocking forever.
+   */
+  if (!__gab_jbisrunning(gab, jb) &&
+      q_gab_value_push(&jb->internal_working_queue, fib)) {
+#if cGAB_LOG_EG
+    gab_fprintf(stderr, "($) LOCAL WORK QFIB $\n", gab_number(gab.wkid), fib);
+#endif
+    return;
   }
 
+  gab_iref(gab, fib);
+
+  /*
+   * It might be preferable to *try* to lock the global mtx here,
+   * and defer to our local waiting queue if we fail to obtain the lock.
+   *
+   * This could be a nice performance improvment, but we need
+   * to work around the larger issue of blocking on awaiting fibers.
+   */
+
+  mtx_lock(&gab.eg->global_work_mtx);
+
+  q_gab_value_dyn_push(&gab.eg->global_work_queue, fib);
+
+  mtx_unlock(&gab.eg->global_work_mtx);
+
+  cnd_signal(&gab.eg->global_work_cnd);
+
 #if cGAB_LOG_EG
-  gab_fprintf(stderr, "($) GLOBAL QFIB $ => $\n", gab_number(gab.wkid), fib,
-              qres);
+  gab_fprintf(stderr, "($) GLOBAL QFIB $\n", gab_number(gab.wkid), fib);
 #endif
 
-  // TODO @cgab @bug: Is this a race condition?
-  q_gab_value_dyn_push(&gab.eg->jobs[gab.wkid].waiting_queue, fib);
-#if cGAB_LOG_EG
-  gab_fprintf(stderr, "($) WAITING QFIB $\n", gab_number(gab.wkid), fib);
-#endif
+  return;
+
+  //
+  //   q_gab_value_dyn_push(&jb->internal_waiting_queue, fib);
+  //
+  // #if cGAB_LOG_EG
+  //   gab_fprintf(stderr, "($) LOCAL WAIT QFIB $\n", gab_number(gab.wkid),
+  //   fib);
+  // #endif
 }
 
 /* Find a string in the table without creating a string object. */
@@ -3549,184 +3635,6 @@ GAB_API gab_value gab_vspanicf(struct gab_triple gab, va_list va, gab_value fib,
       ;
   }
 
-  // Signaling here causes the record to have no keys.
-  gab_value vstatus = gab_message(gab, "status");
-  if (vstatus == gab_cinvalid)
-    return gab_gcunlock(gab), gab_cinvalid;
-
-  gab_value vsrc = gab_message(gab, "src");
-  if (vsrc == gab_cinvalid)
-    return gab_gcunlock(gab), gab_cinvalid;
-
-  gab_value vtok_offset = gab_message(gab, "tok\\offset");
-  if (vtok_offset == gab_cinvalid)
-    return gab_gcunlock(gab), gab_cinvalid;
-
-  gab_value vtok_t = gab_message(gab, "tok\\t");
-  if (vtok_t == gab_cinvalid)
-    return gab_gcunlock(gab), gab_cinvalid;
-
-  gab_value vhint = gab_message(gab, "hint");
-  if (vhint == gab_cinvalid)
-    return gab_gcunlock(gab), gab_cinvalid;
-
-  gab_value vrow = gab_message(gab, "row");
-  if (vrow == gab_cinvalid)
-    return gab_gcunlock(gab), gab_cinvalid;
-
-  gab_value vcol_begin = gab_message(gab, "col\\begin");
-  if (vcol_begin == gab_cinvalid)
-    return gab_gcunlock(gab), gab_cinvalid;
-
-  gab_value vcol_end = gab_message(gab, "col\\end");
-  if (vcol_end == gab_cinvalid)
-    return gab_gcunlock(gab), gab_cinvalid;
-
-  gab_value vbyte_begin = gab_message(gab, "byte\\begin");
-  if (vbyte_begin == gab_cinvalid)
-    return gab_gcunlock(gab), gab_cinvalid;
-
-  gab_value vbyte_end = gab_message(gab, "byte\\end");
-  if (vbyte_end == gab_cinvalid)
-    return gab_gcunlock(gab), gab_cinvalid;
-
-  gab_value vthrd = gab_message(gab, "thread");
-  if (vthrd == gab_cinvalid)
-    return gab_gcunlock(gab), gab_cinvalid;
-
-  gab_value rec = gab_recordof(
-      gab, vstatus, gab_string(gab, gab_status_names[err.status]), vsrc,
-      gab_string(gab, err.src_name), vtok_offset, gab_number(args.tok), vtok_t,
-      gab_string(gab, err.tok_name), vhint, gab_string(gab, hint), vrow,
-      gab_number(err.row), vcol_begin, gab_number(err.col_begin), vcol_end,
-      gab_number(err.col_end), vbyte_begin, gab_number(err.byte_begin),
-      vbyte_end, gab_number(err.byte_end), vthrd, gab_number(args.wkid), );
-
-  gab_egkeep(gab.eg, gab_iref(gab, rec));
-
-  // TODO @cgab @bug: This swallows an error?
-  if (rec == gab_cinvalid)
-    return gab_gcunlock(gab), gab_cinvalid;
-
-  gab_assert(gab_reclen(rec) == 11,
-             "Error record shall be constructed correctly");
-
-  gab_gcunlock(gab);
-
-  return rec;
-}
-
-GAB_INTERNAL gab_value __gab_errtos(struct gab_triple gab, gab_value err) {
-  gab_value token_type = gab_mrecat(gab, err, "tok\\t");
-  if (token_type == gab_cinvalid)
-    return gab_cinvalid;
-  gab_assert(token_type != gab_cundefined, "Must contain token_type");
-
-  gab_value srcname = gab_mrecat(gab, err, "src");
-  if (srcname == gab_cinvalid)
-    return gab_cinvalid;
-  gab_assert(srcname != gab_cundefined, "Must contain srcname");
-
-  gab_value status = gab_mrecat(gab, err, "status");
-  if (status == gab_cinvalid)
-    return gab_cinvalid;
-  gab_assert(status != gab_cundefined, "Must contain status");
-
-  gab_value hint = gab_mrecat(gab, err, "hint");
-  if (hint == gab_cinvalid)
-    return gab_cinvalid;
-  gab_assert(hint != gab_cundefined, "Must contain hint");
-
-  gab_value vtoken = gab_mrecat(gab, err, "tok\\offset");
-  if (vtoken == gab_cinvalid)
-    return gab_cinvalid;
-  gab_assert(vtoken != gab_cundefined, "Must contain vtoken");
-
-  gab_value vrow = gab_mrecat(gab, err, "row");
-  if (vrow == gab_cinvalid)
-    return gab_cinvalid;
-  gab_assert(vrow != gab_cundefined, "Must contain vrow");
-
-  gab_value vcol_begin = gab_mrecat(gab, err, "col\\begin");
-  if (vcol_begin == gab_cinvalid)
-    return gab_cinvalid;
-  gab_assert(vcol_begin != gab_cundefined, "Must contain vcol_begin");
-
-  gab_value vcol_end = gab_mrecat(gab, err, "col\\end");
-  if (vcol_end == gab_cinvalid)
-    return gab_cinvalid;
-  gab_assert(vcol_end != gab_cundefined, "Must contain vcol_end");
-
-  gab_value vbyte_begin = gab_mrecat(gab, err, "byte\\begin");
-  if (vbyte_begin == gab_cinvalid)
-    return gab_cinvalid;
-  gab_assert(vbyte_begin != gab_cundefined, "Must contain vbyte_begin");
-
-  gab_value vbyte_end = gab_mrecat(gab, err, "byte\\end");
-  if (vbyte_end == gab_cinvalid)
-    return gab_cinvalid;
-  gab_assert(vbyte_end != gab_cundefined, "Must contain vbyte_end");
-
-  gab_value vwkid = gab_mrecat(gab, err, "thread");
-  if (vwkid == gab_cinvalid)
-    return gab_cinvalid;
-  gab_assert(vwkid != gab_cundefined, "Must contain vwkid");
-
-  gab_assert(gab_valkind(vtoken) == kGAB_NUMBER,
-             "tok\\offset shall be a number");
-  uint64_t token = gab_valtou(vtoken);
-
-  gab_assert(gab_valkind(vrow) == kGAB_NUMBER, "row shall be a number");
-  uint64_t row = gab_valtou(vrow);
-
-  gab_assert(gab_valkind(vcol_begin) == kGAB_NUMBER,
-             "col\\begin shall be a number");
-  uint64_t col_begin = gab_valtou(vcol_begin);
-
-  gab_assert(gab_valkind(vcol_end) == kGAB_NUMBER,
-             "col\\end shall be a number");
-  uint64_t col_end = gab_valtou(vcol_end);
-
-  gab_assert(gab_valkind(vbyte_begin) == kGAB_NUMBER,
-             "byte\\begin shall be a number");
-  uint64_t byte_begin = gab_valtou(vbyte_begin);
-
-  gab_assert(gab_valkind(vbyte_end) == kGAB_NUMBER,
-             "byte\\end shall be a number, saw %u", gab_valkind(vbyte_end));
-  uint64_t byte_end = gab_valtou(vbyte_end);
-
-  gab_assert(gab_valkind(vwkid) == kGAB_NUMBER,
-             "wkid shall be a number, saw %u", gab_valkind(vwkid));
-  uint64_t wkid = gab_valtou(vwkid);
-  gab_assert(wkid != 0, "wkid shall not be zero");
-
-  enum gab_status status_enum = GAB_OK;
-  const char *statusname = gab_strdata(&status);
-  for (int i = 0; i < LEN_CARRAY(gab_status_names); i++) {
-    if (!strcmp(statusname, gab_status_names[i])) {
-      status_enum = i;
-      break;
-    }
-  }
-
-  gab_assert(status_enum != GAB_OK,
-             "We should not have an ok result in the error path");
-
-  struct errdetails e = {
-      .token = token,
-      .src_name = gab_strdata(&srcname),
-      .status = status_enum,
-      .tok_name = gab_strdata(&token_type),
-      .byte_begin = byte_begin,
-      .byte_end = byte_end,
-      .col_begin = col_begin,
-      .col_end = col_end,
-      .row = row,
-      .wkid = wkid,
-  };
-
-  const char *cstrhint = gab_strdata(&hint);
-
   int64_t (*print_fn)(struct gab_triple, char **, uint64_t *,
                       struct errdetails *, const char *) =
       gab.flags & fGAB_ERR_STRUCTURED ? __gab_ssprinterr : __gab_spprinterr;
@@ -3735,114 +3643,15 @@ GAB_INTERNAL gab_value __gab_errtos(struct gab_triple gab, gab_value err) {
     char buf[i];
     uint64_t n = i;
     char *cursor = buf;
-    if (print_fn(gab, &cursor, &n, &e, cstrhint) >= 0) {
+    if (print_fn(gab, &cursor, &n, &err, hint) >= 0) {
       gab_value newestr = gab_string(gab, buf);
+      gab_egkeep(gab.eg, gab_iref(gab, newestr));
+      gab_gcunlock(gab);
       return newestr;
     }
   }
 
-  return gab_nil;
-}
-
-GAB_API const char *gab_errtocs(struct gab_triple gab, gab_value err) {
-  gab_precondition(gab_valkind(err) == kGAB_RECORD, "Invalid kind %d",
-                   gab_valkind(err));
-
-  if (gab_valkind(err) != kGAB_RECORD)
-    return nullptr;
-
-  if (!gab_recisl(err)) {
-    gab_value str;
-
-    do {
-      str = __gab_errtos(gab, err);
-
-      switch (gab_yield(gab)) {
-      case sGAB_TERM:
-        gab_sigpropagate(gab);
-        break;
-      case sGAB_COLL:
-        gab_gcepochnext(gab);
-        gab_sigpropagate(gab);
-        break;
-      default:
-        continue;
-      }
-    } while (str == gab_cinvalid);
-
-    gab_assert(str != gab_nil, "Shall not fail to create str");
-    gab_assert(gab_strlen(str) > 5, "Shall not return pointer to shortstr");
-    // Only works because this will never be a shortstr.
-    // This is *not* an appropriate way to use
-    // gab_strdata however, because if str *is* a shortstr,
-    // the pointer would be pointing to our local variable str.
-    // And then we would be returning a pointer to a local.
-    return gab_strdata(&str);
-  }
-
-  int len = gab_reclen(err);
-
-  if (!len)
-    return nullptr;
-
-  gab_value total_str = gab_cinvalid;
-  do {
-    total_str = gab_string(gab, "");
-  } while (total_str == gab_cinvalid);
-
-  gab_assert(total_str != gab_cinvalid, "Shall not fail to create str");
-
-  if (total_str == gab_cinvalid)
-    return nullptr;
-
-  for (int i = len - 1; i >= 0; --i) {
-    gab_value next_err = gab_uvrecat(err, i);
-    gab_assert(next_err != gab_nil, "Next error shall not be nil");
-    gab_assert(gab_reclen(next_err) > 1, "Next error shall have values");
-
-    gab_value next_str;
-
-    do {
-      next_str = __gab_errtos(gab, next_err);
-
-      switch (gab_yield(gab)) {
-      case sGAB_TERM:
-        gab_sigpropagate(gab);
-        break;
-      case sGAB_COLL:
-        gab_gcepochnext(gab);
-        gab_sigpropagate(gab);
-        break;
-      default:
-        continue;
-      }
-    } while (next_str == gab_cinvalid);
-
-    gab_assert(next_str != gab_nil, "Shall have valid next str");
-
-    do {
-      total_str = gab_strcat(gab, total_str, next_str);
-
-      switch (gab_yield(gab)) {
-      case sGAB_TERM:
-        gab_sigpropagate(gab);
-        break;
-      case sGAB_COLL:
-        gab_gcepochnext(gab);
-        gab_sigpropagate(gab);
-        break;
-      default:
-        continue;
-      }
-    } while (total_str == gab_cinvalid);
-    // if (total_str == gab_cinvalid)
-    //   return nullptr;
-  }
-
-  gab_assert(gab_strlen(total_str) > 5,
-             "Returned Str Length shall be greater than 5, so as not to "
-             "invalidate pointer.");
-  return gab_strdata(&total_str);
+  return gab_cinvalid;
 }
 
 #define MODULE_SYMBOL "gab_lib"
@@ -4034,81 +3843,6 @@ GAB_API union gab_value_pair gab_use(struct gab_triple gab,
   return (union gab_value_pair){{gab_ok, mmod}};
 }
 
-GAB_API union gab_value_pair gab_run(struct gab_triple gab,
-                                     struct gab_run_argt args) {
-  union gab_value_pair fb = gab_arun(gab, args);
-
-  if (fb.status != gab_cvalid)
-    return fb;
-
-  return gab_fibawait(gab, fb.vresult);
-}
-
-GAB_API union gab_value_pair gab_arun(struct gab_triple gab,
-                                      struct gab_run_argt args) {
-  return gab_tarun(gab, -1, args);
-}
-
-/* TODO @cgab @qol: Refactor this to a send */
-GAB_API union gab_value_pair gab_tarun(struct gab_triple gab, uint64_t tries,
-                                       struct gab_run_argt args) {
-  gab.flags |= args.flags;
-
-  if (gab.flags & fGAB_BUILD_CHECK)
-    return (union gab_value_pair){.status = gab_cinvalid};
-
-  gab_value fb = gab_fiber(gab, (struct gab_fiber_argt){
-                                    .monitor = args.monitor,
-                                    .message = gab_message(gab, mGAB_CALL),
-                                    .receiver = args.main,
-                                    .flags = gab.flags,
-                                    .argv = args.argv,
-                                    .argc = args.len,
-                                });
-
-  if (fb == gab_cinvalid)
-    return (union gab_value_pair){{gab_cinvalid}};
-
-  gab_iref(gab, fb);
-  gab_egkeep(gab.eg, fb);
-
-  // TODO @runtime @perf: Push to local queue instead of always deferring
-  // globally.
-
-  // If we're *in* a valid worker we can push to the local queue.
-  //   if (gab.wkid) {
-  //     q_gab_value *q = &gab.eg->jobs[gab.wkid].queue;
-  // #if cGAB_LOG_EG
-  //     fprintf(stdout, "(%i) localqueue ", gab.wkid);
-  //     gab_fprintf(stdout, "$\n", fb);
-  // #endif
-  //     if (q_gab_value_push(q, fb))
-  //       return (union gab_value_pair){{gab_cvalid, fb}};
-  //   }
-
-#if cGAB_LOG_EG
-  gab_fprintf(stderr, "($) chnput $\n", gab_number(gab.wkid), fb);
-#endif
-
-  // Somehow check if the put will block, and create a job in that case.
-  // Should check to see if the channel has takers waiting already.
-
-  // TODO @cgab @runtime: When spawning a worker thread, try to donate all
-  // queued fibers which have *never* been run. This is safe with our GC
-  // strategy Fibers should not change type *back* to kGAB_FIBER after yielding.
-  // They should remain kGAB_FIBERRUNNING, so that we know if a fiber has *ever*
-  // been run on a thread. In order for our GC to be sound, VM Stacks *cannot*
-  // migrate from thread to thread (After they may have been seen by the gc (ie,
-  // run). We should also *skip* incrementing/decrementing stacks for Fibers
-  // which have never been run in GC.
-
-  if (!__gab_jbspawn(gab, fb))
-    if (gab_tchnput(gab, gab.eg->work_channel, fb, 1000) == gab_ctimeout)
-      return (union gab_value_pair){{gab_ctimeout, fb}};
-
-  return (union gab_value_pair){{gab_cvalid, fb}};
-}
-
 GAB_API union gab_value_pair gab_send(struct gab_triple gab,
                                       struct gab_send_argt args) {
   union gab_value_pair fb = gab_asend(gab, args);
@@ -4140,9 +3874,6 @@ GAB_API union gab_value_pair gab_asend(struct gab_triple gab,
   gab_iref(gab, fb);
   gab_egkeep(gab.eg, fb);
 
-  // TODO @cgab @bug: These chnputs block, which is problematic.
-  // I should really maybe have a queue for this.
-  // These potentially block callers annoyingly long
   if (args.pinmask) {
     struct gab_sig s = atomic_load(&gab.eg->sig);
     int32_t mask = (s.mask) & args.pinmask;
@@ -4155,9 +3886,17 @@ GAB_API union gab_value_pair gab_asend(struct gab_triple gab,
       return __gab_jbspawn(gab, fb) ? (union gab_value_pair){{gab_cvalid, fb}}
                                     : (union gab_value_pair){{gab_cinvalid}};
 
+#if cGAB_LOG_EG
+#endif
+    gab_fprintf(stderr, "($) PIN $ TO $\n", gab_number(gab.wkid), fb,
+                gab_number(wkid));
+
     if (gab.wkid == wkid)
-      q_gab_value_dyn_push(&gab.eg->jobs[wkid].waiting_queue, fb);
+      q_gab_value_dyn_push(&gab.eg->jobs[wkid].internal_waiting_queue, fb);
     else
+      // TODO @cgab @bug: These chnputs block, which is problematic.
+      // I should really maybe have a queue for this.
+      // These potentially block callers annoyingly long
       gab_chnput(gab, gab.eg->jobs[wkid].work_channel, fb);
 
   } else if (!__gab_jbspawn(gab, fb)) {
@@ -4284,7 +4023,7 @@ GAB_API gab_value gab_type(struct gab_triple gab, enum gab_kind k) {
 GAB_API struct gab_gc *gab_gc(struct gab_triple gab) { return &gab.eg->gc; }
 
 GAB_API gab_value gab_thisfiber(struct gab_triple gab) {
-  return q_gab_value_peek(&gab.eg->jobs[gab.wkid].working_queue);
+  return q_gab_value_peek(&gab.eg->jobs[gab.wkid].internal_working_queue);
 }
 
 GAB_API gab_value gab_thisfibmsg(struct gab_triple gab) {
@@ -7471,7 +7210,7 @@ GAB_API bool gab_step(struct gab_triple gab) {
   struct gab_job *job = gab.eg->jobs + gab.wkid;
 
   if ((job->backoff = (job->backoff + 1) * (res == kGAB_JBSTEP_NONE)))
-    thrd_yield();
+    __gab_jbcndwait(gab, job);
 
   // if ((job->backoff = (job->backoff + 1) * (res == kGAB_JBSTEP_NONE)))
   //   thrd_sleep(
@@ -12321,7 +12060,7 @@ GAB_INTERNAL void __gab_gcdoepoch(struct gab_triple gab, int32_t e) {
   fprintf(stderr, "(%i) PEPOCH\t%i\n", gab.wkid, e);
 #endif
 
-  if (q_gab_value_is_empty(&wk->working_queue))
+  if (q_gab_value_is_empty(&wk->internal_working_queue))
     goto fin;
 
 #if cGAB_LOG_GC
@@ -12330,9 +12069,10 @@ GAB_INTERNAL void __gab_gcdoepoch(struct gab_triple gab, int32_t e) {
           wk->working_queue.head - wk->working_queue.tail);
 #endif
 
-  for (uint64_t idx = wk->working_queue.head; idx != wk->working_queue.tail;
-       idx++) {
-    gab_value fiber = wk->working_queue.data[idx & (wk->working_queue.cap - 1)];
+  for (uint64_t idx = wk->internal_working_queue.head;
+       idx != wk->internal_working_queue.tail; idx++) {
+    gab_value fiber = wk->internal_working_queue
+                          .data[idx & (wk->internal_working_queue.cap - 1)];
 
 #if cGAB_LOG_GC
     fprintf(stderr, "PFIBER\t%i\t%i\t%lu\n", e, gab.wkid, idx);
@@ -12595,7 +12335,11 @@ static handler handlers[] = {
 #define EG() (GAB().eg)
 #define FIBER() (gab_thisfiber(GAB()))
 #define REENTRANT() (GAB_VAL_TO_FIBER(FIBER())->reentrant)
-#define RESET_REENTRANT() (REENTRANT() = 0)
+#define RESET_YIELDED()                                                        \
+  ({                                                                           \
+    REENTRANT() = 0;                                                           \
+    GAB_VAL_TO_FIBER(FIBER())->backoff = 0;                                    \
+  })
 #define RESET_BUMP() (GAB_VAL_TO_FIBER(FIBER())->allocator.len = 0)
 #define GC() (GAB().eg->gc)
 #define VM() (__vm)
@@ -12858,6 +12602,7 @@ GAB_INTERNAL union gab_value_pair __gab_vmyield(struct gab_triple gab,
   struct gab_ofiber *fiber = GAB_VAL_TO_FIBER(f);
 
   fiber->reentrant = value;
+  fiber->backoff++;
   return (union gab_value_pair){{gab_ctimeout, f}};
 }
 
@@ -13181,6 +12926,9 @@ GAB_INTERNAL union gab_value_pair __gab_vmexec(struct gab_triple gab,
   gab_precondition(gab_valisfib(f), "Invalid kind");
   struct gab_ofiber *fiber = GAB_VAL_TO_FIBER(f);
 
+  gab_assert(fiber->vm.kb, "Shall have constant table");
+  gab_assert(fiber->vm.ip, "Shall have ip");
+
   if (gab_fibisdone(f))
     return OP_MONITOR_HANDLER(&gab, &fiber->vm, fiber->vm.ip, fiber->vm.kb,
                               fiber->vm.fp, fiber->vm.sp);
@@ -13193,9 +12941,6 @@ GAB_INTERNAL union gab_value_pair __gab_vmexec(struct gab_triple gab,
 
   gab_assert(fiber->vm.sb[2] == 0, "Shall not have return frame delta, saw %lu",
              fiber->vm.sb[2]);
-
-  gab_assert(fiber->vm.kb, "Shall have constant table");
-  gab_assert(fiber->vm.ip, "Shall have ip");
 
   uint8_t *ip = fiber->vm.ip;
 
@@ -13432,14 +13177,14 @@ extern void putcs(char *arg);
     union gab_value_pair res =                                                 \
         (*native->function)(GAB(), pass, SP() - pass, REENTRANT());            \
                                                                                \
-    RESET_REENTRANT();                                                         \
-                                                                               \
     SP() = VM()->sp;                                                           \
                                                                                \
     CHECK_SIGNAL(GAB_SEND_CACHE_SIZE);                                         \
                                                                                \
     if (__gab_unlikely(res.status == gab_ctimeout))                            \
       VM_YIELD(res.bresult, GAB_SEND_CACHE_SIZE);                              \
+                                                                               \
+    RESET_YIELDED();                                                           \
                                                                                \
     RESET_BUMP();                                                              \
                                                                                \
@@ -13524,20 +13269,21 @@ extern void putcs(char *arg);
                                                                                \
     gab_value v = gab_ntchntake(GAB(), c, stackspace, SP() + 1);               \
                                                                                \
-    RESET_REENTRANT();                                                         \
-                                                                               \
     switch (v) {                                                               \
     case gab_ctimeout:                                                         \
       VM_YIELD(gab_ctimeout, GAB_SEND_CACHE_SIZE);                             \
     case gab_cinvalid:                                                         \
+      RESET_YIELDED();                                                         \
       VM_TERM(GAB_SEND_CACHE_SIZE);                                            \
     case gab_cundefined:                                                       \
+      RESET_YIELDED();                                                         \
       DROP_N(have + FRAME_SIZE);                                               \
       PUSH(gab_none);                                                          \
                                                                                \
       SET_HV(below_have + 1);                                                  \
       NEXT();                                                                  \
     default:                                                                   \
+      RESET_YIELDED();                                                         \
       uint64_t len = gab_valtou(v);                                            \
                                                                                \
       DROP_N(have + FRAME_SIZE);                                               \
@@ -13583,7 +13329,7 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
       if (!gab_chnisclosed(c) && gab_chnmatches(c, REENTRANT()))               \
         VM_YIELD(REENTRANT(), GAB_SEND_CACHE_SIZE);                            \
                                                                                \
-      RESET_REENTRANT();                                                       \
+      RESET_YIELDED();                                                         \
                                                                                \
       DROP_N(have + FRAME_SIZE);                                               \
                                                                                \
@@ -13600,13 +13346,14 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
     switch (r) {                                                               \
     case gab_cinvalid:                                                         \
       /* Termination signal */                                                 \
+      RESET_YIELDED();                                                         \
       VM_TERM(GAB_SEND_CACHE_SIZE);                                            \
     case gab_ctimeout:                                                         \
       /* The put timed-out */                                                  \
       VM_YIELD(gab_ctimeout, GAB_SEND_CACHE_SIZE);                             \
     case gab_cundefined:                                                       \
       /* The put failed because the channel is closed.*/                       \
-      RESET_REENTRANT();                                                       \
+      RESET_YIELDED();                                                         \
                                                                                \
       DROP_N(have + FRAME_SIZE);                                               \
                                                                                \
@@ -13781,7 +13528,6 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                                                                                \
       mod = gab_tfibawait(GAB(), reentrant, 0);                                \
                                                                                \
-      RESET_REENTRANT();                                                       \
     } else {                                                                   \
       bool should_reload = have > 1 ? PEEK_N(have - 1) == gab_true : false;    \
                                                                                \
@@ -13807,6 +13553,8 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
       gab_assert(gab_valisfib(mod.vresult), "Reentrant shall be fiber");       \
       VM_YIELD(mod.vresult, GAB_SEND_CACHE_SIZE);                              \
     }                                                                          \
+                                                                               \
+    RESET_YIELDED();                                                           \
                                                                                \
     if (mod.status != gab_ok) {                                                \
       __gab_fibxchg(FIBER(), kGAB_FIBER_ERR);                                  \
@@ -14072,13 +13820,13 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                                                                                \
     CHECK_SIGNAL(GAB_SEND_CACHE_SIZE);                                         \
                                                                                \
-    RESET_REENTRANT();                                                         \
+    if (record == gab_ctimeout)                                                \
+      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
+                                                                               \
+    RESET_YIELDED();                                                           \
                                                                                \
     if (record == gab_cinvalid)                                                \
       VM_TERM(GAB_SEND_CACHE_SIZE);                                            \
-                                                                               \
-    if (record == gab_ctimeout)                                                \
-      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
                                                                                \
     record;                                                                    \
   })
@@ -14091,13 +13839,13 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                                                                                \
     CHECK_SIGNAL(GAB_SEND_CACHE_SIZE);                                         \
                                                                                \
-    RESET_REENTRANT();                                                         \
+    if (record == gab_ctimeout)                                                \
+      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
+                                                                               \
+    RESET_YIELDED();                                                           \
                                                                                \
     if (record == gab_cinvalid)                                                \
       VM_TERM(GAB_SEND_CACHE_SIZE);                                            \
-                                                                               \
-    if (record == gab_ctimeout)                                                \
-      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
                                                                                \
     record;                                                                    \
   })
@@ -14111,13 +13859,13 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                                                                                \
     CHECK_SIGNAL(GAB_SEND_CACHE_SIZE);                                         \
                                                                                \
-    RESET_REENTRANT();                                                         \
+    if (shape == gab_ctimeout)                                                 \
+      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
+                                                                               \
+    RESET_YIELDED();                                                           \
                                                                                \
     if (shape == gab_cinvalid)                                                 \
       VM_TERM(GAB_SEND_CACHE_SIZE);                                            \
-                                                                               \
-    if (shape == gab_ctimeout)                                                 \
-      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
                                                                                \
     shape;                                                                     \
   })
@@ -14130,13 +13878,13 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                                                                                \
     CHECK_SIGNAL(GAB_SEND_CACHE_SIZE);                                         \
                                                                                \
-    RESET_REENTRANT();                                                         \
+    if (list == gab_ctimeout)                                                  \
+      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
+                                                                               \
+    RESET_YIELDED();                                                           \
                                                                                \
     if (list == gab_cinvalid)                                                  \
       VM_TERM(GAB_SEND_CACHE_SIZE);                                            \
-                                                                               \
-    if (list == gab_ctimeout)                                                  \
-      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
                                                                                \
     list;                                                                      \
   })
@@ -14149,13 +13897,13 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                                                                                \
     CHECK_SIGNAL(GAB_SEND_CACHE_SIZE);                                         \
                                                                                \
-    RESET_REENTRANT();                                                         \
+    if (str == gab_ctimeout)                                                   \
+      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
+                                                                               \
+    RESET_YIELDED();                                                           \
                                                                                \
     if (str == gab_cinvalid)                                                   \
       VM_TERM(GAB_SEND_CACHE_SIZE);                                            \
-                                                                               \
-    if (str == gab_ctimeout)                                                   \
-      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
                                                                                \
     str;                                                                       \
   })
@@ -14168,13 +13916,13 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                                                                                \
     CHECK_SIGNAL(GAB_SEND_CACHE_SIZE);                                         \
                                                                                \
-    RESET_REENTRANT();                                                         \
+    if (bin == gab_ctimeout)                                                   \
+      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
+                                                                               \
+    RESET_YIELDED();                                                           \
                                                                                \
     if (bin == gab_cinvalid)                                                   \
       VM_TERM(GAB_SEND_CACHE_SIZE);                                            \
-                                                                               \
-    if (bin == gab_ctimeout)                                                   \
-      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
                                                                                \
     bin;                                                                       \
   })
@@ -14200,13 +13948,13 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                                                                                \
     CHECK_SIGNAL(GAB_PACK_SIZE);                                               \
                                                                                \
-    RESET_REENTRANT();                                                         \
+    if (rec == gab_ctimeout)                                                   \
+      VM_YIELD(gab_nil, GAB_PACK_SIZE);                                        \
+                                                                               \
+    RESET_YIELDED();                                                           \
                                                                                \
     if (rec == gab_cinvalid)                                                   \
       VM_TERM(GAB_PACK_SIZE);                                                  \
-                                                                               \
-    if (rec == gab_ctimeout)                                                   \
-      VM_YIELD(gab_nil, GAB_PACK_SIZE);                                        \
                                                                                \
     SP()++;                                                                    \
                                                                                \
@@ -14229,13 +13977,13 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                                                                                \
     CHECK_SIGNAL(GAB_PACK_SIZE);                                               \
                                                                                \
-    RESET_REENTRANT();                                                         \
+    if (rec == gab_ctimeout)                                                   \
+      VM_YIELD(gab_nil, GAB_PACK_SIZE);                                        \
+                                                                               \
+    RESET_YIELDED();                                                           \
                                                                                \
     if (rec == gab_cinvalid)                                                   \
       VM_TERM(GAB_PACK_SIZE);                                                  \
-                                                                               \
-    if (rec == gab_ctimeout)                                                   \
-      VM_YIELD(gab_nil, GAB_PACK_SIZE);                                        \
                                                                                \
     DROP_N(len - 1);                                                           \
                                                                                \
@@ -14279,13 +14027,13 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                                                                                \
     CHECK_SIGNAL(GAB_PACK_SIZE);                                               \
                                                                                \
-    RESET_REENTRANT();                                                         \
+    if (rec == gab_ctimeout)                                                   \
+      VM_YIELD(gab_nil, GAB_PACK_SIZE);                                        \
+                                                                               \
+    RESET_YIELDED();                                                           \
                                                                                \
     if (rec == gab_cinvalid)                                                   \
       VM_TERM(GAB_PACK_SIZE);                                                  \
-                                                                               \
-    if (rec == gab_ctimeout)                                                   \
-      VM_YIELD(gab_nil, GAB_PACK_SIZE);                                        \
                                                                                \
     DROP_N(len - 1);                                                           \
                                                                                \
@@ -14321,13 +14069,13 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                                                                                \
     CHECK_SIGNAL(GAB_PACK_SIZE);                                               \
                                                                                \
-    RESET_REENTRANT();                                                         \
+    if (rec == gab_ctimeout)                                                   \
+      VM_YIELD(gab_nil, GAB_PACK_SIZE);                                        \
+                                                                               \
+    RESET_YIELDED();                                                           \
                                                                                \
     if (rec == gab_cinvalid)                                                   \
       VM_TERM(GAB_PACK_SIZE);                                                  \
-                                                                               \
-    if (rec == gab_ctimeout)                                                   \
-      VM_YIELD(gab_nil, GAB_PACK_SIZE);                                        \
                                                                                \
     DROP_N(len - 1);                                                           \
                                                                                \
@@ -14465,7 +14213,7 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
 #define MICRO_OP_BINARY_EQ(a, b) (gab_valeq(a, b))
 
 /*
- * Any opcode that yields *must* call RESET_REENTRANT().
+ * Any opcode that yields *must* call RESET_YIELDED().
  */
 
 #define MICRO_OP_BINARY_STR_CONCAT(a, b)                                       \
@@ -14474,13 +14222,13 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                                                                                \
     CHECK_SIGNAL(GAB_SEND_CACHE_SIZE);                                         \
                                                                                \
-    RESET_REENTRANT();                                                         \
+    if (val_ab == gab_ctimeout)                                                \
+      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
+                                                                               \
+    RESET_YIELDED();                                                           \
                                                                                \
     if (val_ab == gab_cinvalid)                                                \
       VM_TERM(GAB_SEND_CACHE_SIZE);                                            \
-                                                                               \
-    if (val_ab == gab_ctimeout)                                                \
-      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
                                                                                \
     gab_verify(gab_valkind(val_ab) == kGAB_STRING,                             \
                "str concat shall return string");                              \
@@ -14494,13 +14242,13 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                                                                                \
     CHECK_SIGNAL(GAB_SEND_CACHE_SIZE);                                         \
                                                                                \
-    RESET_REENTRANT();                                                         \
+    if (val_ab == gab_ctimeout)                                                \
+      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
+                                                                               \
+    RESET_YIELDED();                                                           \
                                                                                \
     if (val_ab == gab_cinvalid)                                                \
       VM_TERM(GAB_SEND_CACHE_SIZE);                                            \
-                                                                               \
-    if (val_ab == gab_ctimeout)                                                \
-      VM_YIELD(gab_nil, GAB_SEND_CACHE_SIZE);                                  \
                                                                                \
     gab_verify(gab_valkind(val_ab) == kGAB_BINARY,                             \
                "bin concat shall return binary");                              \
@@ -14700,7 +14448,7 @@ CASE_CODE(MONITOR) {
     if (!gab_chnisclosed(channel) && gab_chnmatches(channel, REENTRANT()))
       VM_YIELD(REENTRANT(), 1);
 
-    RESET_REENTRANT();
+    RESET_YIELDED();
     /* Reset the stack before returning */
     VM()->sp = VM()->sb;
 
@@ -14716,13 +14464,14 @@ CASE_CODE(MONITOR) {
   case gab_cinvalid:
     /* Termination signal */
     STORE_SP();
+    RESET_YIELDED();
     return __gab_fibresult(FIBER());
   case gab_ctimeout:
     /* The put timed-out */
     VM_YIELD(gab_ctimeout, 1);
   case gab_cundefined:
     /* The put failed because the channel is closed.*/
-    RESET_REENTRANT();
+    RESET_YIELDED();
     return __gab_fibresult(FIBER());
   default:
     // flockfile(stderr);

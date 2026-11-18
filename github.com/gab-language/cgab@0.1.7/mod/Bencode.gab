@@ -1,16 +1,21 @@
 array_xf := Transducers.map (a :: a.to\bencode)
 
-object_xf := Transducers.map (v k) :: k.to\bencode + v.to\bencode
+object_xf := Transducers.map ((v k) :: k.to\bencode + v.to\bencode)
 
 bencode\do_encode_record: .defcase {
-  true: array :: Strings.make("l", array.join array_xf, "e")
+  true: array :: Strings.make("l", array.join("" array_xf), "e")
   # Bencode encoding requires that keys of dictionaries
   # be lexicographically sorted.
   # the sort: method takes care of that on records for us.
-  false: object :: Strings.make("d", object.sort.join object_xf, "e")
+  false: object :: do
+    Strings.make("d", object.sort.join("" object_xf), "e")
+  end
 }
 
 to\bencode: .defcase {
+  Messages.t
+  () :: self.to\string.to\bencode
+
   Numbers.t
   () :: Strings.make('i', self.floor, 'e')
 

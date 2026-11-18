@@ -184,7 +184,7 @@ int missing_subcommand_argument_error(const char *subcommand,
 }
 
 void print_err(struct gab_triple gab, gab_value err) {
-  const char *str = gab_errtocs(gab, err);
+  const char *str = gab_strdata(&err);
   fprintf(stderr, "%s\n", str);
 }
 
@@ -193,9 +193,9 @@ gab_value handle_result(struct gab_triple gab, d_result *cache, gab_value fib,
   if (fib != results[1])
     return fib;
 
-  if (gab_valkind(results[2]) == kGAB_RECORD) {
+  if (gab_valkind(results[2]) == kGAB_STRING) {
 
-    const char *errstr = gab_errtocs(gab, results[2]);
+    const char *errstr = gab_strdata(&results[2]);
     gab_assert(errstr != nullptr, "Should allocate error string");
     fputs(errstr, stderr);
 
@@ -219,8 +219,8 @@ void pop_and_printerr(struct gab_triple gab, gab_value fib) {
   d_result res_cache;
   d_result_create(&res_cache, 8);
 
-  if (gab_valkind(fib) == kGAB_RECORD) {
-    const char *errstr = gab_errtocs(gab, fib);
+  if (gab_valkind(fib) == kGAB_STRING) {
+    const char *errstr = gab_strdata(&fib);
     gab_assert(errstr != nullptr, "Should allocate error string");
     fputs(errstr, stderr);
     return;
@@ -307,7 +307,7 @@ bool check_and_printerr(union gab_value_pair *res) {
         continue;
       }
 
-    const char *errstr = gab_errtocs(_gab, res->vresult);
+    const char *errstr = gab_strdata(&res->vresult);
     assert(errstr != nullptr);
 
     if (errstr)

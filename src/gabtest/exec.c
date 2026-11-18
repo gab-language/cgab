@@ -8,9 +8,11 @@ static MunitResult test_parse_and_compile(const MunitParameter params[],
   const char *module = "test_valid";
   const char *source = "1 + 1";
 
-  struct gab_src* src = gab_source(gab, gab_string(gab, module), strlen(source), source);
+  struct gab_src *src =
+      gab_source(gab, gab_string(gab, module), strlen(source), source);
 
-  union gab_value_pair parsed_valid = gab_parse(gab, src, (struct gab_parse_argt){});
+  union gab_value_pair parsed_valid =
+      gab_parse(gab, src, (struct gab_parse_argt){});
 
   munit_assert_uint64(parsed_valid.status, ==, gab_cvalid);
 
@@ -30,10 +32,11 @@ static MunitResult test_parse_and_compile(const MunitParameter params[],
   source = "? bad_syntax := ";
   src = gab_source(gab, gab_string(gab, module), strlen(source), source);
 
-  union gab_value_pair parsed_invalid = gab_parse(gab, src, (struct gab_parse_argt){});
+  union gab_value_pair parsed_invalid =
+      gab_parse(gab, src, (struct gab_parse_argt){});
 
   munit_assert_uint64(parsed_invalid.status, ==, gab_cinvalid);
-  munit_assert_uint64(gab_valkind(parsed_invalid.vresult), ==, kGAB_RECORD);
+  munit_assert_uint64(gab_valkind(parsed_invalid.vresult), ==, kGAB_STRING);
 
   return MUNIT_OK;
 }
@@ -225,15 +228,17 @@ static MunitResult test_exec_source(const MunitParameter params[], void *data) {
 
 static MunitResult test_run_block(const MunitParameter params[], void *data) {
 
-  const char* module =  "test_build";
-  const char* source =  "x * 2";
+  const char *module = "test_build";
+  const char *source = "x * 2";
 
-  struct gab_src* src = gab_source(gab, gab_string(gab, module), strlen(source), source);
+  struct gab_src *src =
+      gab_source(gab, gab_string(gab, module), strlen(source), source);
 
-  union gab_value_pair built = gab_build(gab, src, (struct gab_parse_argt){
-      .argv = (const char *[]){"x"},
-      .len = 1,
-  });
+  union gab_value_pair built = gab_build(gab, src,
+                                         (struct gab_parse_argt){
+                                             .argv = (const char *[]){"x"},
+                                             .len = 1,
+                                         });
 
   gab_srccomplete(gab, src);
 
@@ -242,9 +247,14 @@ static MunitResult test_run_block(const MunitParameter params[], void *data) {
   gab_value block = built.vresult;
 
   gab_value args[] = {gab_number(10)};
-  struct gab_run_argt run_args = {.main = block, .len = 1, .argv = args};
+  struct gab_send_argt run_args = {
+      .receiver = block,
+      .message = gab_message(gab, mGAB_CALL),
+      .len = 1,
+      .argv = args,
+  };
 
-  union gab_value_pair run_res = gab_run(gab, run_args);
+  union gab_value_pair run_res = gab_send(gab, run_args);
   munit_assert_uint64(run_res.status, ==, gab_ok);
 
   return MUNIT_OK;

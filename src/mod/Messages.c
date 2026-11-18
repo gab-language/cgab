@@ -76,7 +76,9 @@ GAB_DYNLIB_NATIVE_FN(message, gen) {
   if (len < 0)
     return gab_panicf(gab, "sprintf buffer too small", gab_number(argc - 1));
 
-  gab_value msg = gab_nmessage(gab, len, buf);
+  // Don't include the null byte, which does count as a byte 
+  // written by sprintf.
+  gab_value msg = gab_nmessage(gab, len - 1, buf);
   gab_vmpush(gab_thisvm(gab), msg);
   return gab_union_cvalid(gab_nil);
 }

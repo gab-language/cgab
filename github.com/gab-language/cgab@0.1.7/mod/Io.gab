@@ -1,6 +1,8 @@
 eprintln:.def () :: module.stderr.stream\send('$\n'.psprintf(self).to\binary)
 println:.def () :: module.stdout.stream\send('$\n'.psprintf(self).to\binary)
 
+(1 + 1)
+
 printf:.def(
   Strings.t
   (args*) :: do
@@ -9,7 +11,7 @@ printf:.def(
 
 [module.Sockets.t, module.Files.t] .defmodule {
   <!: (arg) :: do 
-    self.stream\send(arg.to\string.to\binary)
+    self.stream\send(arg.to\string.to\binary).unwrap
     self
   end
   >!: () :: do
