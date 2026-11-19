@@ -82,7 +82,7 @@ serve\code: .defcase {
       'id' req.id
       'session' session.or 'none'
       'status' ['done' 'error']
-      'ex' err.to\string
+      'ex' '$'.psprintf(err)
     })
   end
 }
