@@ -8474,6 +8474,7 @@ GAB_INTERNAL int64_t __gab_spprint_through(char **dest, uint64_t *n,
     // Depth should be irrelevant bc these should be
     // primitives only
     const char *color = __gab_kndcolor(t.as.val);
+
     if (__gab_snprintf_through(dest, n, "%s", color) < 0)
       return -1;
 
@@ -8659,7 +8660,7 @@ GAB_API int64_t gab_psvalinspect(char **dest, uint64_t *n, gab_value value,
   "  name := " GAB_GREEN "\"Uncle Bob\"" GAB_RESET "\n\n"                      \
   "Symbols captured from parent scopes may not be rebound.\n\n"                \
   "  name := " GAB_GREEN "\"Uncle Bob\"" GAB_RESET "\n\n"                      \
-  "  () :: name := " GAB_GREEN "\"Old Bob\"" GAB_MAGENTA " # Not allowed"
+  "  () :: name := " GAB_GREEN "\"Old Bob\"" GAB_MAGENTA " # Not allowed" GAB_RESET
 
 #define FMT_MALFORMED_BINDING                                                  \
   "This binding is malformed - a valid binding looks like:\n\n"                \

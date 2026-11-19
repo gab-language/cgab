@@ -20,10 +20,20 @@
  *  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
  * IN THE SOFTWARE.
+ */
+
+/*
+ *  ██████╗ ██████╗  █████╗ ██████╗
+ * ██╔════╝██╔════╝ ██╔══██╗██╔══██╗
+ * ██║     ██║  ███╗███████║██████╔╝
+ * ██║     ██║   ██║██╔══██║██╔══██╗
+ * ╚██████╗╚██████╔╝██║  ██║██████╔╝
+ *  ╚═════╝ ╚═════╝ ╚═╝  ╚═╝╚═════╝
  *
  * @file
- * @brief A small, fast, and portable implementation of the gab programming
- * language
+ * @brief A small, fast, and portable implementation of the gab language.
+ *
+ * This is the cgab library.
  */
 
 #include <float.h>
@@ -242,8 +252,9 @@
 
 /*
  * When workers have no work to do or their fibers are repeatedly yielding,
- * we need to slow down the worker by sleeping it, such that we don't spin and take up 100% cpu.
- * This value is scaled logarithmically based on how many times we've failed to make progress.
+ * we need to slow down the worker by sleeping it, such that we don't spin and
+ * take up 100% cpu. This value is scaled logarithmically based on how many
+ * times we've failed to make progress.
  *
  * A value of zero would mean that the engine *never waits*, and spins forever
  * using as much cpu as the os allows.
