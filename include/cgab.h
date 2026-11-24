@@ -315,8 +315,8 @@
  *
  * The number of fibers a given job may hold in its working queue.
  */
-#ifndef cGAB_WORKER_LOCALQUEUE_MAX
-#define cGAB_WORKER_LOCALQUEUE_MAX 32
+#ifndef cGAB_WORKER_WORKINGQUEUE_CAP
+#define cGAB_WORKER_WORKINGQUEUE_CAP 128
 #endif
 
 /*
@@ -412,9 +412,9 @@
  * Static size of the gc mod buffers. Statically known from the below inputs.
  * essentially: sizeof(stack) * max_num_stacks
  */
-#define GAB_GC_MOD_BUFF_MAX (cGAB_STACK_MAX * (cGAB_WORKER_LOCALQUEUE_MAX + 1))
+#define GAB_GC_MOD_BUFF_MAX (cGAB_STACK_MAX * (cGAB_WORKER_WORKINGQUEUE_CAP + 1))
 
-#if GAB_GC_MOD_BUFF_MAX < (cGAB_STACK_MAX * cGAB_WORKER_LOCALQUEUE_MAX)
+#if GAB_GC_MOD_BUFF_MAX < (cGAB_STACK_MAX * cGAB_WORKER_WORKINGQUEUE_CAP)
 #error "cGAB_GC_MOD_BUFF_MAX must be greater than to cGAB_STACK_MAX"
 #endif
 
@@ -1437,7 +1437,7 @@ struct gab_obj {
  */
 #define T gab_value
 #define DEF_T gab_cinvalid
-#define SIZE cGAB_WORKER_LOCALQUEUE_MAX
+#define SIZE cGAB_WORKER_WORKINGQUEUE_CAP
 #include "queue.h"
 
 #define T gab_value

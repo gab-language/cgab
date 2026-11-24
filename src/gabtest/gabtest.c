@@ -19,7 +19,7 @@ int main(int argc, char *argv[MUNIT_ARRAY_PARAM(argc + 1)]) {
   union gab_value_pair result = gab_create(
       (struct gab_create_argt){
           .jobs = 4,
-          .wait = 0,
+          .wait = 1,
       },
       &gab);
 

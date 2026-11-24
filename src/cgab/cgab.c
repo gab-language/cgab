@@ -2178,6 +2178,7 @@ GAB_INTERNAL enum __gab_jbstep_k __gab_jbstep(struct gab_triple gab,
 
   // The worker is terminated.
   case gab_cinvalid:
+    job->consecutive_yields = 0;
     gab_assert(GAB_VAL_TO_FIBER(fiber)->backoff == 0,
                "Done fiber should have zero backoff");
     gab_assert(gab_fibisdone(popped), "A terminated fiber shall be done");
@@ -2289,7 +2290,7 @@ GAB_INTERNAL uint64_t __gab_calcbackoffns(uint64_t scale_factor,
 }
 
 void __gab_jbcndwait(struct gab_triple gab, struct gab_job *job) {
-  if (!gab.eg->wait)
+  if (gab.eg->wait == 1)
     return;
 
   mtx_lock(&gab.eg->global_work_mtx);
@@ -3870,7 +3871,7 @@ GAB_API union gab_value_pair gab_asend(struct gab_triple gab,
                                     : (union gab_value_pair){{gab_cinvalid}};
 
 #if cGAB_LOG_EG
-    gab_fprintf(stderr, "($) PIN $ TO $\n", gab_number(gab.wkid), fb,
+    gab_fprintf(stdout, "($) PIN $ TO $\n", gab_number(gab.wkid), fb,
                 gab_number(wkid));
 #endif
 
