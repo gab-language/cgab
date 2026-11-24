@@ -3,6 +3,8 @@ println:.def () :: module.stdout.stream\send('$\n'.psprintf(self).to\binary)
 
 (1 + 1)
 
+a := 2
+
 printf:.def(
   Strings.t
   (args*) :: do

@@ -110,6 +110,7 @@ server\serve: .defcase {
   end
   eval: (server req) :: do
     ast := req.code.as\gab.unwrap # TODO HANDLE ERR
+    'ast:\n$'.sprintf(ast).println
     Blocks.make(\[] ast).serve\code(server req)
   end
   describe: (server req) :: do
