@@ -112,6 +112,31 @@ enum gab_bcop_kind {
 #undef OP_CODE
 };
 
+static const char *gab_status_names[] = {
+#define STATUS(name, message) #name,
+#include "status_code.h"
+#undef STATUS
+};
+
+static const char *gab_token_names[] = {
+#define TOKEN(message) #message,
+#include "token.h"
+#undef TOKEN
+};
+
+static const char *gab_status_messages[] = {
+#define STATUS(name, message) message,
+#include "status_code.h"
+#undef STATUS
+};
+
+static const char *gab_opcode_names[] = {
+#define OP_CODE(name) #name,
+#include "bytecode.h"
+#undef OP_CODE
+#undef GAB_OPCODE_NAMES_IMPL
+};
+
 /**
  * Structure used to actually execute bytecode
  *
@@ -1482,19 +1507,6 @@ GAB_INTERNAL uint64_t __gab_srcappend(struct gab_src *self, uint64_t len,
   return self->bytecode.len;
 }
 
-GAB_INTERNAL void __gab_srccomplete(struct gab_triple gab,
-                                    struct gab_src *self) {
-  for (int i = 0; i < self->len; i++) {
-    uint8_t *bc = malloc(self->bytecode.len);
-    memcpy(bc, self->bytecode.data, self->bytecode.len);
-
-    gab_value *ks = malloc(self->constants.len * sizeof(gab_value));
-    memcpy(ks, self->constants.data, self->constants.len * sizeof(gab_value));
-
-    self->thread_bytecode[i] = (struct src_bytecode){bc, ks};
-  }
-}
-
 GAB_API gab_value gab_srcname(struct gab_src *src) { return src->name; }
 
 GAB_API uint64_t gab_srcline(struct gab_src *src, uint64_t bytecode_offset) {
@@ -2029,13 +2041,6 @@ GAB_INTERNAL bool __gab_jbisrunning(struct gab_triple gab,
   return job->running;
 }
 
-static const char *gab_opcode_names[] = {
-#define OP_CODE(name) #name,
-#include "bytecode.h"
-#undef OP_CODE
-#undef GAB_OPCODE_NAMES_IMPL
-};
-
 enum __gab_jbstep_k {
   kGAB_JBSTEP_BAIL = 0,
   kGAB_JBSTEP_STEP = 1,
@@ -2061,9 +2066,9 @@ GAB_INTERNAL enum __gab_jbstep_k __gab_jbstep(struct gab_triple gab,
   gab_fprintf(stderr, "($) TAKING\n", gab_number(gab.wkid));
 #endif
 
-    mtx_lock(&job->external_waiting_queue_mtx);
-    gab_value fiber = q_gab_value_dyn_pop(&job->external_waiting_queue);
-    mtx_unlock(&job->external_waiting_queue_mtx);
+  mtx_lock(&job->external_waiting_queue_mtx);
+  gab_value fiber = q_gab_value_dyn_pop(&job->external_waiting_queue);
+  mtx_unlock(&job->external_waiting_queue_mtx);
 
 #if cGAB_LOG_EG
   gab_fprintf(stdout, "\n($) local chntake result: $\n", gab_number(gab.wkid),
@@ -3449,24 +3454,6 @@ GAB_API int64_t gab_vsprintf(char *dest, uint64_t n, const char *fmt,
   return n - remaining;
 }
 
-static const char *gab_status_names[] = {
-#define STATUS(name, message) #name,
-#include "status_code.h"
-#undef STATUS
-};
-
-static const char *gab_token_names[] = {
-#define TOKEN(message) #message,
-#include "token.h"
-#undef TOKEN
-};
-
-static const char *gab_status_messages[] = {
-#define STATUS(name, message) message,
-#include "status_code.h"
-#undef STATUS
-};
-
 /* pretty-print an error into a string buffer */
 GAB_INTERNAL int64_t __gab_spprinterr(struct gab_triple gab, char **buf,
                                       uint64_t *len, struct errdetails *args,
@@ -3530,22 +3517,25 @@ GAB_INTERNAL int64_t __gab_spprinterr(struct gab_triple gab, char **buf,
 
     int leftpad = (int)(tok_src.data - line_src.data);
     // int tokpad = (int)tok_src.len - 2;
-    int rhs_width = (int)tok_src.len - 1;
+    int nunderline = (int)tok_src.len;
 
-    const char *lhs = "^";
-    const char *rhs = "^^^^^^^^^^^^^^^^^^^^^^";
+    const char *underline = "^^^^^^^^^^^^^^^^^^^^^^";
 
     if (__gab_snprintf_through(buf, len,
                                "\n" GAB_RED "%.4" PRIu64 "" GAB_RESET "| %.*s"
-                               "\n      " GAB_YELLOW "%*s%s%.*s" GAB_RESET "",
+                               "\n      " GAB_YELLOW "%*s%.*s" GAB_RESET "",
                                line_num, (int)line_src.len, line_src.data,
-                               leftpad, "", lhs, rhs_width, rhs) < 0) {
+                               leftpad, "", nunderline, underline) < 0) {
       return -1;
     }
 
     if (line_num < src->lines.len) {
       uint64_t next_line_num = line_num;
       s_char next_line_src = v_s_char_val_at(&src->lines, next_line_num);
+
+      gab_assert(next_line_src.len <= 40,
+                 "Line length should not be greater than 40 chars: %lu",
+                 next_line_src.len);
 
       if (next_line_src.len > whitespace_skipped)
         if (__gab_snprintf_through(
@@ -3581,6 +3571,7 @@ GAB_INTERNAL int64_t __gab_ssprinterr(struct gab_triple gab, char **buf,
 GAB_API gab_value gab_vspanicf(struct gab_triple gab, va_list va, gab_value fib,
                                struct gab_err_argt args) {
   struct errdetails err = {
+      .token = args.tok,
       .tok_name =
           args.src && args.src->source && args.src->source->len
               ? gab_token_names[v_gab_token_val_at(&args.src->tokens, args.tok)]
@@ -3622,6 +3613,8 @@ GAB_API gab_value gab_vspanicf(struct gab_triple gab, va_list va, gab_value fib,
       gab.flags & fGAB_ERR_STRUCTURED ? __gab_ssprinterr : __gab_spprinterr;
 
   for (uint64_t i = 128;; i <<= 1) {
+    gab_assert(i < cGAB_ERR_SPRINTF_BUF_MAX,
+               "Surpassed sprintf buffer maximum with value %lu", i);
     char buf[i];
     uint64_t n = i;
     char *cursor = buf;
@@ -8661,7 +8654,8 @@ GAB_API int64_t gab_psvalinspect(char **dest, uint64_t *n, gab_value value,
   "  name := " GAB_GREEN "\"Uncle Bob\"" GAB_RESET "\n\n"                      \
   "Symbols captured from parent scopes may not be rebound.\n\n"                \
   "  name := " GAB_GREEN "\"Uncle Bob\"" GAB_RESET "\n\n"                      \
-  "  () :: name := " GAB_GREEN "\"Old Bob\"" GAB_MAGENTA " # Not allowed" GAB_RESET
+  "  () :: name := " GAB_GREEN "\"Old Bob\"" GAB_MAGENTA                       \
+  " # Not allowed" GAB_RESET
 
 #define FMT_MALFORMED_BINDING                                                  \
   "This binding is malformed - a valid binding looks like:\n\n"                \
@@ -9052,12 +9046,15 @@ GAB_INTERNAL void __gab_prsnewlines(struct gab_triple gab,
     ;
 }
 
-GAB_INTERNAL uint64_t node_getinfo_begin(struct gab_src *src, gab_value node) {
+GAB_INTERNAL uint64_t __gab_nodebegin(struct gab_src *src, gab_value node) {
   return d_uint64_t_read(&src->node_begin_toks, node);
 }
 
 GAB_INTERNAL gab_value __gab_nodeinfoput(struct gab_src *src, gab_value node,
                                          uint64_t begin, uint64_t end) {
+  gab_assert(begin != -1, "Invalid begin");
+  gab_assert(end != -1, "Invalid end");
+
   d_uint64_t_insert(&src->node_begin_toks, node, begin);
   d_uint64_t_insert(&src->node_end_toks, node, end);
   return node;
@@ -9199,7 +9196,8 @@ GAB_INTERNAL gab_value __gab_nodesend(struct gab_triple gab, gab_value lhs,
 GAB_INTERNAL gab_value __gab_prsexpbody(struct gab_triple gab,
                                         struct parser *parser,
                                         enum gab_token t) {
-  uint64_t begin = parser->offset;
+  // If our target token isn't EOF, then we actually begin one token before.
+  uint64_t begin = parser->offset - (t != TOKEN_EOF);
 
   gab_value result = __gab_nodeempty(gab, parser);
   gab_iref(gab, result);
@@ -9246,7 +9244,7 @@ GAB_INTERNAL gab_value __gab_prsexpbody(struct gab_triple gab,
 GAB_INTERNAL gab_value __gab_prsexpuntil(struct gab_triple gab,
                                          struct parser *parser,
                                          enum gab_token t) {
-  uint64_t begin = parser->offset;
+  uint64_t begin = parser->offset - 1;
 
   gab_value result = __gab_nodeempty(gab, parser);
   gab_iref(gab, result);
@@ -9296,7 +9294,7 @@ GAB_INTERNAL gab_value __gab_prsexp(struct gab_triple gab,
                           FMT_MALFORMED_EXPRESSION),
            gab_cinvalid;
 
-  uint64_t begin = parser->offset;
+  uint64_t begin = parser->offset - 1;
 
   gab_value node = rule.prefix(gab, parser, gab_cinvalid);
   gab_iref(gab, node);
@@ -9407,7 +9405,7 @@ GAB_INTERNAL gab_value __gab_prsstr(struct gab_triple gab,
 
 GAB_INTERNAL gab_value __gab_prsrec(struct gab_triple gab,
                                     struct parser *parser, gab_value lhs) {
-  uint64_t begin = parser->offset;
+  uint64_t begin = parser->offset - 1;
 
   gab_value result = __gab_prsexpuntil(gab, parser, TOKEN_RBRACK);
 
@@ -9431,7 +9429,7 @@ GAB_INTERNAL gab_value __gab_prsrec(struct gab_triple gab,
 
 GAB_INTERNAL gab_value __gab_prslst(struct gab_triple gab,
                                     struct parser *parser, gab_value lhs) {
-  uint64_t begin = parser->offset;
+  uint64_t begin = parser->offset - 1;
 
   gab_value result = __gab_prsexpuntil(gab, parser, TOKEN_RBRACE);
 
@@ -9546,7 +9544,7 @@ GAB_API gab_value gab_quote(struct gab_triple gab, struct parser *parser,
 
 GAB_INTERNAL gab_value __gab_prsuqt(struct gab_triple gab,
                                     struct parser *parser, gab_value lhs) {
-  uint64_t begin = parser->offset;
+  uint64_t begin = parser->offset - 1;
 
   gab_value node = __gab_prsexpuntil(gab, parser, TOKEN_RPAREN);
 
@@ -9566,7 +9564,7 @@ GAB_INTERNAL gab_value __gab_prsuqt(struct gab_triple gab,
 
 GAB_INTERNAL gab_value __gab_prsqqt(struct gab_triple gab,
                                     struct parser *parser, gab_value lhs) {
-  uint64_t begin = parser->offset;
+  uint64_t begin = parser->offset - 1;
 
   gab_value node = __gab_prsexpuntil(gab, parser, TOKEN_RBRACE);
 
@@ -9589,7 +9587,7 @@ GAB_INTERNAL gab_value __gab_prsqqt(struct gab_triple gab,
 
 GAB_INTERNAL gab_value __gab_prsshp(struct gab_triple gab,
                                     struct parser *parser, gab_value lhs) {
-  uint64_t begin = parser->offset;
+  uint64_t begin = parser->offset - 1;
 
   gab_value result = __gab_prsexpuntil(gab, parser, TOKEN_RBRACK);
 
@@ -9628,7 +9626,7 @@ GAB_INTERNAL gab_value __gab_prsblk(struct gab_triple gab,
 
 GAB_INTERNAL gab_value __gab_prssend(struct gab_triple gab,
                                      struct parser *parser, gab_value lhs) {
-  uint64_t begin = parser->offset;
+  uint64_t begin = parser->offset - 1;
 
   gab_value msg = __gab_tfprsprevid(gab, parser);
 
@@ -9641,15 +9639,17 @@ GAB_INTERNAL gab_value __gab_prssend(struct gab_triple gab,
 
   uint64_t end = parser->offset;
 
-  __gab_nodeinfoput(parser->src, node, begin, end);
-  __gab_nodeinfoput(parser->src, gab_uvrecat(node, 0), begin, end);
+  uint64_t lhs_begin = __gab_nodebegin(parser->src, lhs);  
+
+  __gab_nodeinfoput(parser->src, node, lhs_begin, end);
+  __gab_nodeinfoput(parser->src, gab_uvrecat(node, 0), begin, begin);
 
   return node;
 }
 
 GAB_INTERNAL gab_value __gab_prssendop(struct gab_triple gab,
                                        struct parser *parser, gab_value lhs) {
-  uint64_t begin = parser->offset;
+  uint64_t begin = parser->offset - 1;
 
   gab_value msg = __gab_prsprevid(gab, parser);
 
@@ -9735,7 +9735,7 @@ GAB_INTERNAL gab_value __gab_prssendop(struct gab_triple gab,
  */
 GAB_INTERNAL gab_value __gab_prsmac(struct gab_triple gab,
                                     struct parser *parser, gab_value lhs) {
-  uint64_t begin = parser->offset;
+  uint64_t begin = parser->offset - 1;
 
   gab_value msg = __gab_prsprevid(gab, parser);
 
@@ -9785,7 +9785,8 @@ GAB_INTERNAL struct parse_rule __gab_prsrule(enum gab_token k) {
 
 GAB_INTERNAL gab_value __gab_parse(struct gab_triple gab,
                                    struct parser *parser) {
-  uint64_t begin = parser->offset;
+  gab_assert(parser->offset == 0, "Should start from 0");
+  uint64_t begin = 0;
 
   if (__gab_prscurrtok(parser) == TOKEN_EOF)
     return __gab_prstokeat(gab, parser),
@@ -9890,16 +9891,18 @@ GAB_INTERNAL void __gab_obcpush(struct bc *bc, uint8_t op, gab_value node) {
   bc->prev_op = op;
   bc->prev_op_at = v_uint8_t_push(&bc->bc, op);
 
-  uint64_t offset = node_getinfo_begin(bc->src, node);
+  uint64_t offset = __gab_nodebegin(bc->src, node);
+  gab_assert(offset != -1, "Invalid offset");
 
-  v_uint64_t_push(&bc->bc_toks, offset - (offset != 0));
+  size_t i = v_uint64_t_push(&bc->bc_toks, offset);
 }
 
 GAB_INTERNAL void __gab_bbcpush(struct bc *bc, uint8_t data, gab_value node) {
-  uint64_t offset = node_getinfo_begin(bc->src, node);
+  uint64_t offset = __gab_nodebegin(bc->src, node);
+  gab_assert(offset != -1, "Invalid offset");
 
   v_uint8_t_push(&bc->bc, data);
-  v_uint64_t_push(&bc->bc_toks, offset - (offset != 0));
+  size_t i = v_uint64_t_push(&bc->bc_toks, offset);
 }
 
 GAB_INTERNAL void __gab_sbcpush(struct bc *bc, uint16_t data, gab_value node) {
@@ -12548,9 +12551,6 @@ GAB_INTERNAL uint64_t __gab_tokenfromip(struct gab_triple gab,
   gab_assert(ip >= __gab_protosrcbegin(gab, p), "ip shall be within src range");
   uint64_t offset = ip - __gab_protosrcbegin(gab, p);
 
-  if (offset)
-    offset--;
-
   uint64_t token = v_uint64_t_val_at(&p->src->bytecode_toks, offset);
 
   return token;
@@ -12706,7 +12706,7 @@ __gab_vmerror(struct gab_triple gab, enum gab_status s, const char *fmt, ...) {
 
 GAB_API union gab_value_pair gab_vpanicf(struct gab_triple gab, const char *fmt,
                                          va_list va) {
-  if (gab_thisfiber(gab) == gab_cinvalid) {
+  if (!__gab_jbisrunning(gab, gab.eg->jobs + gab.wkid)) {
     gab_value err = gab_vspanicf(
         gab, va,
         (gab.flags & fGAB_WITHOLD_ERR) ? gab_cundefined : gab_thisfiber(gab),
@@ -13627,6 +13627,8 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
 
 #define VM_PANIC(dist, status, ...)                                            \
   ({                                                                           \
+    IP() -= dist;                                                              \
+                                                                               \
     STORE();                                                                   \
                                                                                \
     if (!__gab_fibxchg(FIBER(), kGAB_FIBER_ERR))                               \
