@@ -17,6 +17,9 @@ ByteStream := stream\byte: .defclass (
     end
   })
 
+ARGS_NAMES := \[Shapes, Messages, Strings, Binaries, Numbers, Blocks, Records, Fibers, Channels, Ranges, Transducers, Io]
+ARGS_VALS  := [Shapes, Messages, Strings, Binaries, Numbers, Blocks, Records, Fibers, Channels, Ranges, Transducers, Io]
+
 # Transforms a stream of input byte-data
 # Into a single bencode object.
 # Pulls bytes until a valid bencode value can be parsed.
