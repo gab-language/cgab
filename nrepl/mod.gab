@@ -182,7 +182,7 @@ Server := nrepl\server: .defclass (
 
       'Server listening!'.println
 
-      portfile := Io.Files.make('.nrepl-port', '').unwrap
+      portfile := Io.Files.make('.nrepl-port', create\trunc:).unwrap
       portfile.stream\send(Strings.make(self.port).to\binary)
 
       Fibers.make () :: do

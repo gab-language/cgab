@@ -1478,13 +1478,29 @@ GAB_DYNLIB_NATIVE_FN(io, open) {
   if (gab_valkind(path) != kGAB_STRING)
     return gab_pktypemismatch(gab, path, kGAB_STRING);
 
-  if (gab_valkind(perm) != kGAB_STRING)
-    return gab_pktypemismatch(gab, perm, kGAB_STRING);
+  if (gab_valkind(perm) != kGAB_MESSAGE)
+    return gab_pktypemismatch(gab, perm, kGAB_MESSAGE);
+
+  uint16_t flags = QOPEN_READ;
+
+  if (perm != gab_nil) {
+    if (perm == gab_message(gab, "append"))
+      flags = QOPEN_APPEND;
+    else if (perm == gab_message(gab, "create\\append"))
+      flags = QOPEN_CREATE_APPEND;
+    else if (perm == gab_message(gab, "trunc"))
+      flags = QOPEN_TRUNCATE;
+    else if (perm == gab_message(gab, "create\\trunc"))
+      flags = QOPEN_CREATE_TRUNCATE;
+    else
+      return gab_panicf(gab, "Unexpected file open flag $", perm);
+
+  }
 
   const char *cpath = gab_strdata(&path);
   /*const char *cperm = gab_strdata(&perm);*/
 
-  qd_t qd = qopen(cpath);
+  qd_t qd = qopen(cpath, flags);
 
   while (!qd_status(qd))
     switch (gab_yield(gab)) {
