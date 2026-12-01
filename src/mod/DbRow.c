@@ -50,7 +50,7 @@
  * so there is no synchronization needed for them.
  */
 
-#define cGAB_CSQLITE_TYPE "db\\row"
+#define cGAB_CSQLITE_TYPE "DbRow"
 #define cGAB_CSQLITE_STMT_TYPE "db\\row\\stmt"
 
 #define cGAB_CSQLITE_MAXPATH 2048
@@ -322,10 +322,9 @@ GAB_DYNLIB_NATIVE_FN(row, source) {
 }
 
 GAB_DYNLIB_MAIN_FN {
-  gab_value mod = gab_arg(0);
+  gab_value conn_mod = gab_arg(0);
 
-  gab_value conn_type = gab_string(gab, cGAB_CSQLITE_TYPE);
-  gab_value conn_mod = gab_strtomsg(conn_type);
+  gab_value conn_type = gab_msgtostr(conn_mod);
 
   gab_value stmt_type = gab_string(gab, cGAB_CSQLITE_STMT_TYPE);
   gab_value stmt_mod = gab_strtomsg(stmt_type);
@@ -360,11 +359,9 @@ GAB_DYNLIB_MAIN_FN {
               gab_message(gab, ">!"),
               stmt_type,
               gab_snative(gab, ">!", gab_mod_row_source),
-          },
-          );
+          }, );
 
   return (union gab_value_pair){
       .status = gab_ok,
-      .vresult = mod,
   };
 }

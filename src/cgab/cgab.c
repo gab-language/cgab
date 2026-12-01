@@ -9486,6 +9486,7 @@ GAB_INTERNAL gab_value __gab_qqtrec(struct gab_triple gab,
     gab_assert(rhs != gab_cinvalid, "Shall not fail to create node");
 
     gab_value node = __gab_nodesend(gab, lhs, msg, rhs);
+
     return node;
   }
   case kGAB_SHAPELIST: {
@@ -9499,8 +9500,11 @@ GAB_INTERNAL gab_value __gab_qqtrec(struct gab_triple gab,
     gab_iref(gab, result);
 
     for (uint64_t i = 0; i < gab_reclen(node); i++) {
-      gab_value newresult =
-          gab_lstcat(gab, result, gab_quote(gab, parser, gab_uvrecat(node, i)));
+      gab_value element = gab_uvrecat(node, i);
+      gab_value qelement = gab_quote(gab, parser, element);
+
+      gab_value newresult = gab_lstcat(gab, result, qelement);
+
       gab_assert(newresult != gab_cinvalid, "Shall not fail to create node");
       gab_iref(gab, newresult);
       gab_dref(gab, result);
@@ -9639,7 +9643,7 @@ GAB_INTERNAL gab_value __gab_prssend(struct gab_triple gab,
 
   uint64_t end = parser->offset;
 
-  uint64_t lhs_begin = __gab_nodebegin(parser->src, lhs);  
+  uint64_t lhs_begin = __gab_nodebegin(parser->src, lhs);
 
   __gab_nodeinfoput(parser->src, node, lhs_begin, end);
   __gab_nodeinfoput(parser->src, gab_uvrecat(node, 0), begin, begin);
@@ -11068,7 +11072,7 @@ GAB_INTERNAL gab_value __gab_bcrec(struct gab_triple gab, struct bc *bc,
                                    gab_value tuple, gab_value node,
                                    gab_value env) {
   // Unquoting a record can mean one of two things:
-  //  - This is a block, and each of the membres need to be compiled and
+  //  - This is a do/end, and each of the membres need to be compiled and
   //  trimmed, except for the last.
   //  - This is a send, and the send needs to be emitted.
   switch (gab_valkind(gab_recshp(node))) {
@@ -11113,6 +11117,11 @@ GAB_INTERNAL gab_value __gab_bcrec(struct gab_triple gab, struct bc *bc,
 
     for (uint64_t i = 0; i < len; i++) {
       gab_value child_node = gab_uvrecat(node, i);
+
+      if (gab_valkind(child_node) != kGAB_RECORD || !gab_recisl(child_node))
+        return __gab_bcerror(gab, bc, node, GAB_PANIC,
+                             "Expected AST tuple, but got:\n\n$", child_node),
+               gab_cinvalid;
 
       env = __gab_bctup(gab, bc, child_node, env);
 

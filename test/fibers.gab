@@ -1,0 +1,17 @@
+~~: .defcase {
+  Numbers.t
+  () :: self
+  Records.t
+  () :: self.*
+}
+
+# Some kinda neat splice
+add_n := (n) :: Blocks.make(\[a], \[a + \(n~~)]).unwrap
+
+add_1 := add_n.(1)
+
+double := add_n.(\[a]) # Add a to itself
+
+double.(4).println # => 8
+
+add_1.(4).println

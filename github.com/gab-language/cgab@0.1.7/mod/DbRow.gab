@@ -1,8 +1,8 @@
-Dbrow := 'github.com/gab-language/cgab@0.1.7'.use 'csqlite'
+Query := module.Query
 
-Query := Dbrow.Query
+module.t.println
 
-[Dbrow.t] .defmodule {
+[module.t] .defmodule {
   eval: (sql, vars*) :: do
     stmt := self.query(sql, vars*).unwrap
     stmt.collect
@@ -21,5 +21,3 @@ Query := Dbrow.Query
 }
 
 Query.t.defseq
-
-Dbrow
