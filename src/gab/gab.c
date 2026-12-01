@@ -266,6 +266,8 @@ void pop_and_printerr(struct gab_triple gab, gab_value fib) {
 }
 
 bool check_and_printerr(union gab_value_pair *res) {
+  gab_fprintf(stdout, "CHECKANDPRINT $ $\n", res->status, res->vresult);
+
   if (res->status == gab_ctimeout) {
     *res = gab_fibawait(_gab, res->vresult);
   }
@@ -556,20 +558,25 @@ union gab_value_pair gab_use_source(struct gab_triple gab, const char *path,
   }
 
   union gab_value_pair fiber =
-      gab_exec(gab, (struct gab_exec_argt){
-                        .monitor = _monitor,
-                        .name = path,
-                        .source = (const char *)src->data,
-                        .source_len = src->len,
-                        .flags = gab.flags,
-                        .len = len,
-                        .sargv = sargs,
-                        .vargv = vargs,
-                    });
+      gab_aexec(gab, (struct gab_exec_argt){
+                         .monitor = _monitor,
+                         .name = path,
+                         .source = (const char *)src->data,
+                         .source_len = src->len,
+                         .flags = gab.flags,
+                         .len = len,
+                         .sargv = sargs,
+                         .vargv = vargs,
+                     });
 
   a_char_destroy(src);
 
-  return fiber;
+  gab_fprintf(stdout, "USESRC: $ $\n", fiber.status, fiber.vresult);
+
+  return (union gab_value_pair){{
+      fiber.status == gab_cvalid ? gab_ctimeout : gab_cinvalid,
+      fiber.vresult,
+  }};
 }
 
 bool file_exister(const char *path) {
@@ -645,7 +652,7 @@ GAB_DYNLIB_NATIVE_FN(system, use) {
 
   if (reentrant) {
     gab_assert(gab_valisfib(reentrant), "Reentrant shall be fiber");
-    mod = gab_tfibawait(gab, reentrant, 0);
+    mod = gab_tfibawait(gab, reentrant, 1);
   } else {
     gab_value package = gab_arg(1);
     if (gab_valkind(package) != kGAB_STRING)

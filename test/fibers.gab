@@ -1,4 +1,4 @@
-~~: .defcase {
+<>: .defcase {
   Numbers.t
   () :: self
   Records.t
@@ -6,7 +6,7 @@
 }
 
 # Some kinda neat splice
-add_n := (n) :: Blocks.make(\[a], \[a + \(n~~)]).unwrap
+add_n := (n) :: Blocks.make(\[a], \[a + \(n<>)]).unwrap
 
 add_1 := add_n.(1)
 

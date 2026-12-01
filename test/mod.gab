@@ -379,6 +379,12 @@ blocks\make_varargs\test: .def (t :: do
   t.expect(args.at 4 .unwrap ==: 5)
 end)
 
+blocks\make_fail\test: .def (t :: do
+  (ok b) := Blocks.make(\[1] \[])
+
+  t.expect(ok ==: ok:)
+end)
+
 Point := { x: nil:, y: nil: }?
 
 records\have_properties\test: .def (t :: do

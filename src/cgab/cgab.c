@@ -1552,6 +1552,7 @@ struct primitive {
     gab_value val;
     enum gab_kind kind;
     const char *message;
+    const char **keys;
   };
   gab_value primitive;
 };
@@ -1815,7 +1816,50 @@ struct primitive kind_primitives[] = {
         .kind = kGAB_CHANNEL,
         .primitive = gab_primitive(OP_SEND_PRIMITIVE_CHANNEL_TAKE),
     },
+    {
+        .name = mGAB_SPLICE,
+        .kind = kGAB_NUMBER,
+        .primitive = gab_primitive(OP_SEND_PRIMITIVE_SELF),
+    },
+    {
+        .name = mGAB_SPLICE,
+        .kind = kGAB_STRING,
+        .primitive = gab_primitive(OP_SEND_PRIMITIVE_SELF),
+    },
+    {
+        .name = mGAB_SPLICE,
+        .kind = kGAB_BINARY,
+        .primitive = gab_primitive(OP_SEND_PRIMITIVE_SELF),
+    },
+    {
+        .name = mGAB_SPLICE,
+        .kind = kGAB_RECORD,
+        .primitive = gab_primitive(OP_SEND_PRIMITIVE_SPLATLIST),
+    },
 };
+
+struct primitive shape_primitives[] = {
+    {
+        .name = mGAB_SPLICE,
+        .keys =
+            (const char *[]){
+                mGAB_AST_NODE_SEND_LHS,
+                mGAB_AST_NODE_SEND_MSG,
+                mGAB_AST_NODE_SEND_RHS,
+                nullptr,
+            },
+        .primitive = gab_primitive(OP_SEND_PRIMITIVE_SELF),
+    },
+};
+
+uint64_t shape_primitive_len(const char **keys) {
+  uint64_t res = 0;
+
+  while (keys[res])
+    res++;
+
+  return res;
+}
 
 struct native {
   const char *name;
@@ -2585,6 +2629,19 @@ GAB_API union gab_value_pair gab_create(struct gab_create_argt args,
     }
   }
 
+  for (int i = 0; i < LEN_CARRAY(shape_primitives); i++) {
+    gab_egkeep(
+        gab.eg,
+        gab_iref(gab,
+                 gab_def(gab, (struct gab_def_argt){
+                                  gab_message(gab, shape_primitives[i].name),
+                                  gab_mshape(gab, 1,
+                                             shape_primitive_len(
+                                                 shape_primitives[i].keys),
+                                             shape_primitives[i].keys),
+                                  shape_primitives[i].primitive,
+                              })));
+  }
   gab_gcunlock(gab);
 
   if (args.init_hook)
@@ -3533,9 +3590,9 @@ GAB_INTERNAL int64_t __gab_spprinterr(struct gab_triple gab, char **buf,
       uint64_t next_line_num = line_num;
       s_char next_line_src = v_s_char_val_at(&src->lines, next_line_num);
 
-      gab_assert(next_line_src.len <= 40,
-                 "Line length should not be greater than 40 chars: %lu",
-                 next_line_src.len);
+      // gab_assert(next_line_src.len <= 40,
+      //            "Line length should not be greater than 40 chars: %lu",
+      //            next_line_src.len);
 
       if (next_line_src.len > whitespace_skipped)
         if (__gab_snprintf_through(
@@ -3810,6 +3867,8 @@ GAB_API union gab_value_pair gab_use(struct gab_triple gab,
     // Is it a bug to have multiple vm_exec's on the c stack at once?
     union gab_value_pair result = curr->resource->loader(
         gab, curr->path, args.len + 1, env_sargv, env_vargv);
+
+    gab_fprintf(stdout, "RESOURCE LOADED $ $\n", result.status, result.vresult);
 
     if (result.status != gab_ok)
       return result;
@@ -7135,14 +7194,14 @@ GAB_API union gab_value_pair gab_tfibawait(struct gab_triple gab, gab_value f,
       gab_sigpropagate(gab);
       break;
     case sGAB_TERM:
-      return (union gab_value_pair){{gab_cinvalid}};
+      return (union gab_value_pair){{gab_cinvalid, f}};
     default:
       break;
     }
 
     sofar++;
     if (sofar > tries)
-      return (union gab_value_pair){{gab_ctimeout}};
+      return (union gab_value_pair){{gab_ctimeout, f}};
   }
 
   return __gab_fibresult(f);
@@ -13521,7 +13580,8 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
     if (reentrant) {                                                           \
       gab_assert(gab_valisfib(reentrant), "Reentrant shall be fiber");         \
                                                                                \
-      mod = gab_tfibawait(GAB(), reentrant, 0);                                \
+      mod = gab_tfibawait(GAB(), reentrant, 1);                                \
+      gab_fprintf(stdout, "REENTER $\n", mod.vresult);                           \
                                                                                \
     } else {                                                                   \
       bool should_reload = have > 1 ? PEEK_N(have - 1) == gab_true : false;    \
@@ -13545,7 +13605,10 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
     }                                                                          \
                                                                                \
     if (mod.status == gab_ctimeout) {                                          \
-      gab_assert(gab_valisfib(mod.vresult), "Reentrant shall be fiber");       \
+      gab_fprintf(stdout, "YIELD $\n", mod.vresult);                           \
+      gab_assert(gab_valisfib(mod.vresult),                                    \
+                 "Reentrant shall be fiber, not %u",                           \
+                 gab_valkind(mod.vresult));                                    \
       VM_YIELD(mod.vresult, GAB_SEND_CACHE_SIZE);                              \
     }                                                                          \
                                                                                \
@@ -14895,6 +14958,26 @@ CASE_CODE(SEND_PRIMITIVE_USE) {
   SEND_GUARD_KIND(r, kGAB_STRING);
 
   MICRO_OP_USE(have);
+
+  NEXT();
+}
+
+CASE_CODE(SEND_PRIMITIVE_SELF) {
+  gab_value *ks = READ_SENDCONSTANTS;
+  uint64_t have = HV();
+  uint64_t below_have = BELOW_HV();
+
+  gab_value r = PEEK_N(have);
+
+  SEND_GUARD_CACHED_MESSAGE_SPECS(ks[GAB_SEND_KSPECS]);
+
+  SEND_GUARD_CACHED_RECEIVER_TYPE(r);
+
+  DROP_N(have + FRAME_SIZE);
+
+  PUSH(r);
+
+  SET_HV(below_have + 1);
 
   NEXT();
 }

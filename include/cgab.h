@@ -412,7 +412,8 @@
  * Static size of the gc mod buffers. Statically known from the below inputs.
  * essentially: sizeof(stack) * max_num_stacks
  */
-#define GAB_GC_MOD_BUFF_MAX (cGAB_STACK_MAX * (cGAB_WORKER_WORKINGQUEUE_CAP + 1))
+#define GAB_GC_MOD_BUFF_MAX                                                    \
+  (cGAB_STACK_MAX * (cGAB_WORKER_WORKINGQUEUE_CAP + 1))
 
 #if GAB_GC_MOD_BUFF_MAX < (cGAB_STACK_MAX * cGAB_WORKER_WORKINGQUEUE_CAP)
 #error "cGAB_GC_MOD_BUFF_MAX must be greater than to cGAB_STACK_MAX"
@@ -532,6 +533,7 @@ enum gab_status {
 #define mGAB_GTE ">="
 #define mGAB_SPLATLIST "*"
 #define mGAB_SPLATDICT "**"
+#define mGAB_SPLICE "<>"
 #define mGAB_CONS "cons"
 #define mGAB_TYPE "?"
 #define mGAB_BIN "~"
@@ -2986,7 +2988,7 @@ GAB_API gab_value gab_block(struct gab_triple gab, gab_value prototype);
     gab_value mkeys[len];                                                      \
     for (uint64_t i = 0; i < len; i++)                                         \
       mkeys[i] = gab_message(gab, keys[i]);                                    \
-    gab_shape(gab, 1, sizeof(keys) / sizeof(gab_value), mkeys);                \
+    gab_shape(gab, 1, len, mkeys);                                             \
   })
 
 /*
@@ -3001,6 +3003,14 @@ GAB_API gab_value gab_block(struct gab_triple gab, gab_value prototype);
  */
 GAB_API gab_value gab_shape(struct gab_triple gab, uint64_t stride,
                             uint64_t len, gab_value *keys);
+
+GAB_API_INLINE gab_value gab_mshape(struct gab_triple gab, uint64_t stride,
+                                    uint64_t len, const char **keys) {
+  gab_value mkeys[len];
+  for (uint64_t i = 0; i < len; i++)
+    mkeys[i] = gab_message(gab, keys[i]);
+  return gab_shape(gab, 1, len, mkeys);
+};
 
 /*
  * @brief Create a list-shape of length len.

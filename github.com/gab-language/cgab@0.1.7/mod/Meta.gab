@@ -1,0 +1,42 @@
+node\send := node\send:.defclass(
+  gab\lhs: gab\msg: gab\rhs:
+  default:
+  {})
+
+node\number := node\number:
+node\symbol := node\symbol:
+node\tuple  := node\tuple:
+node\string := node\string:
+
+[module].defmodule {
+  Send: node\send
+  Number: node\number
+  Symbol: node\symbol
+  Tuple: node\tuple
+  String: node\string
+}
+
+t: .defcase {
+  node\number Numbers.t
+  node\symbol Binaries.t
+  node\tuple  Records.t
+  node\string Strings.t
+  node\send   node\send.t
+}
+
+<> .defcase {
+  module.Send.t
+  () :: self
+
+  module.Number.t
+  () :: self
+
+  module.Symbol.t
+  () :: self
+
+  module.String.t
+  () :: self
+
+  module.Tuple.t
+  () :: self*
+}
