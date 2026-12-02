@@ -266,8 +266,6 @@ void pop_and_printerr(struct gab_triple gab, gab_value fib) {
 }
 
 bool check_and_printerr(union gab_value_pair *res) {
-  gab_fprintf(stdout, "CHECKANDPRINT $ $\n", res->status, res->vresult);
-
   if (res->status == gab_ctimeout) {
     *res = gab_fibawait(_gab, res->vresult);
   }
@@ -571,8 +569,6 @@ union gab_value_pair gab_use_source(struct gab_triple gab, const char *path,
 
   a_char_destroy(src);
 
-  gab_fprintf(stdout, "USESRC: $ $\n", fiber.status, fiber.vresult);
-
   return (union gab_value_pair){{
       fiber.status == gab_cvalid ? gab_ctimeout : gab_cinvalid,
       fiber.vresult,
@@ -658,7 +654,7 @@ GAB_DYNLIB_NATIVE_FN(system, use) {
     if (gab_valkind(package) != kGAB_STRING)
       return gab_pktypemismatch(gab, package, kGAB_STRING);
 
-    mod = gab_use(gab, (struct gab_use_argt){
+    mod = gab_tuse(gab, (struct gab_use_argt){
                            .spackage_name = gab_strdata(&package),
                            .len = _nargs,
                            .argv = _vargs,
@@ -896,7 +892,7 @@ int run_bundle(const char *mod, uint64_t argc, const char **argv) {
   init_args(res, modules, ndefault_modules);
 
   union gab_value_pair run_res =
-      gab_use(_gab, (struct gab_use_argt){
+      gab_tuse(_gab, (struct gab_use_argt){
                         .spackage_name = module_to_load,
                         .len = _nargs,
                         .sargv = _sargs,
@@ -933,7 +929,7 @@ int run_file(const char *package, uint64_t flags, uint32_t wait, uint64_t jobs,
 
   init_args(res, modules, nmodules);
 
-  union gab_value_pair run_res = gab_use(_gab, (struct gab_use_argt){
+  union gab_value_pair run_res = gab_tuse(_gab, (struct gab_use_argt){
                                                    .flags = flags,
                                                    .spackage_name = package,
                                                    .len = _nargs,

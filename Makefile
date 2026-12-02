@@ -264,7 +264,7 @@ $(BUILD_PREFIX)/libgrapheme.a:  $(VENDOR_PREFIX)/libgrapheme/gen/bidirectional.h
 
 $(BUILD_PREFIX)/libllhttp.a: $(VENDOR_PREFIX)/llhttp.h
 	make clean -s -C $(VENDOR_PREFIX)/llhttp
-	make CLANG="$(TARGETCC)" -s -C $(VENDOR_PREFIX)/llhttp
+	make CLANG="$(TARGETCC)" -C $(VENDOR_PREFIX)/llhttp
 	mv $(VENDOR_PREFIX)/llhttp/build/libllhttp.a $(BUILD_PREFIX)/
 
 $(BUILD_PREFIX)/libbearssl.a:

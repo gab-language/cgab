@@ -524,8 +524,13 @@ struct gab_oprototype {
 
 #define NAME gab_modules
 #define K uint64_t
-#define V gab_value
-#define DEF_V gab_cundefined
+#define V union gab_value_pair
+#define DEF_V                                                                  \
+  (union gab_value_pair) {                                                     \
+    {                                                                          \
+      gab_cundefined, gab_cundefined                                           \
+    }                                                                          \
+  }
 #define HASH(a) (a)
 #define EQUAL(a, b) (a == b)
 #include "dict.h"
@@ -2665,13 +2670,13 @@ GAB_API union gab_value_pair gab_create(struct gab_create_argt args,
   for (int i = 0; i < len; i++) {
     struct gab_module *pkg = args.modules + i;
 
-    union gab_value_pair res = gab_use(gab, (struct gab_use_argt){
-                                                .spackage_name = pkg->package,
-                                                .smodule_name = pkg->module,
-                                                .len = nargs,
-                                                .sargv = sargs,
-                                                .argv = vargs,
-                                            });
+    union gab_value_pair res = gab_tuse(gab, (struct gab_use_argt){
+                                                 .spackage_name = pkg->package,
+                                                 .smodule_name = pkg->module,
+                                                 .len = nargs,
+                                                 .sargv = sargs,
+                                                 .argv = vargs,
+                                             });
 
     if (res.status == gab_ctimeout)
       res = gab_fibawait(gab, res.vresult);
@@ -3136,29 +3141,57 @@ GAB_INTERNAL struct gab_oshape *__gab_legshpfind(struct gab_eg *self,
   }
 }
 
-GAB_API gab_value gab_segmodat(struct gab_eg *eg, const char *name) {
+GAB_API union gab_value_pair
+gab_segmodat(struct gab_eg *eg, const char *package, const char *module) {
+  uint64_t pkglen = strlen(package);
+  uint64_t modlen = module ? strlen(module) : 0;
+
+  char name[pkglen + modlen + 2];
+  memcpy(name + 0, package, pkglen);
+  name[pkglen] = ':';
+
+  if (module)
+    memcpy(name + pkglen + 1, module, modlen);
+
+  name[pkglen + modlen + 1] = '\0';
+
   uint64_t hash = s_char_hash(s_char_cstr(name));
 
   mtx_lock(&eg->modules_mtx);
 
-  gab_value module = d_gab_modules_read(&eg->modules, hash);
+  union gab_value_pair result = d_gab_modules_read(&eg->modules, hash);
 
   mtx_unlock(&eg->modules_mtx);
 
-  return module;
+  return result;
 }
 
-GAB_API gab_value gab_segmodput(struct gab_eg *eg, const char *name,
-                                gab_value module) {
+GAB_API union gab_value_pair gab_segmodput(struct gab_eg *eg,
+                                           const char *package,
+                                           const char *module,
+                                           union gab_value_pair result) {
+  uint64_t pkglen = strlen(package);
+  uint64_t modlen = module ? strlen(module) : 0;
+
+  char name[pkglen + modlen + 2];
+  memcpy(name + 0, package, pkglen);
+  name[pkglen] = ':';
+
+  if (module)
+    memcpy(name + pkglen + 1, module, modlen);
+
+  name[pkglen + modlen + 1] = '\0';
+
   uint64_t hash = s_char_hash(s_char_cstr(name));
 
   mtx_lock(&eg->modules_mtx);
 
-  if (d_gab_modules_read(&eg->modules, hash) != gab_cundefined)
-    return mtx_unlock(&eg->modules_mtx), gab_cundefined;
+  if (d_gab_modules_read(&eg->modules, hash).status != gab_cundefined)
+    return mtx_unlock(&eg->modules_mtx),
+           (union gab_value_pair){{gab_cundefined}};
 
-  d_gab_modules_insert(&eg->modules, hash, module);
-  return mtx_unlock(&eg->modules_mtx), module;
+  d_gab_modules_insert(&eg->modules, hash, result);
+  return mtx_unlock(&eg->modules_mtx), result;
 }
 
 GAB_API uint64_t gab_egkeep(struct gab_eg *gab, gab_value v) {
@@ -3805,8 +3838,9 @@ gab_resolve(struct gab_triple gab, const char *package, const char *module) {
   return gab_mresolve(gab.eg->resroots, gab.eg->res, package, module);
 }
 
-GAB_API union gab_value_pair gab_use(struct gab_triple gab,
-                                     struct gab_use_argt args) {
+// How to pass created module back around?
+GAB_API union gab_value_pair gab_tuse(struct gab_triple gab,
+                                      struct gab_use_argt args) {
   gab_precondition(gab.wkid != 0, "wkid must not be zero.");
 
   gab.flags |= args.flags;
@@ -3855,25 +3889,22 @@ GAB_API union gab_value_pair gab_use(struct gab_triple gab,
                : gab_panicf(gab, "Package @ could not be found",
                             gab_string(gab, package));
 
+  union gab_value_pair cache = gab_segmodat(gab.eg, package, module);
+
+  if (cache.status != gab_cundefined)
+    return cache;
+
   for (const struct gab_module_res *curr = mod; curr; curr = curr->next) {
     gab_precondition(curr->resource->loader != nullptr,
                      "Expected valid resource loader fn pointer");
-    gab_value cache = gab_segmodat(gab.eg, curr->path);
-
-    if (cache != gab_cundefined)
-      continue;
 
     // TODO @cgab @bug: Loaders may spawn fibers, and thus yield.
     // Is it a bug to have multiple vm_exec's on the c stack at once?
     union gab_value_pair result = curr->resource->loader(
         gab, curr->path, args.len + 1, env_sargv, env_vargv);
 
-    gab_fprintf(stdout, "RESOURCE LOADED $ $\n", result.status, result.vresult);
-
     if (result.status != gab_ok)
       return result;
-
-    gab_segmodput(gab.eg, curr->path, result.vresult);
   }
 
   return (union gab_value_pair){{gab_ok, mmod}};
@@ -13577,23 +13608,22 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
     uintptr_t reentrant = REENTRANT();                                         \
     union gab_value_pair mod;                                                  \
                                                                                \
+    gab_value module = have > 1 ? PEEK_N(have - 1) : 0;                        \
+                                                                               \
     if (reentrant) {                                                           \
       gab_assert(gab_valisfib(reentrant), "Reentrant shall be fiber");         \
                                                                                \
       mod = gab_tfibawait(GAB(), reentrant, 1);                                \
-      gab_fprintf(stdout, "REENTER $\n", mod.vresult);                           \
                                                                                \
     } else {                                                                   \
       bool should_reload = have > 1 ? PEEK_N(have - 1) == gab_true : false;    \
-                                                                               \
-      gab_value module = have > 1 ? PEEK_N(have - 1) : 0;                      \
                                                                                \
       SEND_GUARD_KIND(r, kGAB_STRING);                                         \
                                                                                \
       if (module)                                                              \
         PANIC_GUARD_KIND(module, kGAB_STRING);                                 \
                                                                                \
-      mod = gab_use(                                                           \
+      mod = gab_tuse(                                                          \
           GAB(), (struct gab_use_argt){                                        \
                      .flags = should_reload ? fGAB_USE_RELOAD : 0,             \
                      .spackage_name = gab_strdata(&r),                         \
@@ -13605,7 +13635,6 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
     }                                                                          \
                                                                                \
     if (mod.status == gab_ctimeout) {                                          \
-      gab_fprintf(stdout, "YIELD $\n", mod.vresult);                           \
       gab_assert(gab_valisfib(mod.vresult),                                    \
                  "Reentrant shall be fiber, not %u",                           \
                  gab_valkind(mod.vresult));                                    \
@@ -13614,6 +13643,9 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                                                                                \
     RESET_YIELDED();                                                           \
                                                                                \
+    gab_segmodput(EG(), gab_strdata(&r),                                       \
+                  module ? gab_strdata(&module) : nullptr, mod);               \
+                                                                               \
     if (mod.status != gab_ok) {                                                \
       __gab_fibxchg(FIBER(), kGAB_FIBER_ERR);                                  \
       VM_GIVEN(GAB_SEND_CACHE_SIZE, mod.vresult);                              \
@@ -13621,7 +13653,7 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
                                                                                \
     DROP_N(have + FRAME_SIZE);                                                 \
                                                                                \
-    PUSH(mod.vresult);                                                         \
+    PUSH(module ? gab_strtomsg(module) : gab_strtomsg(r));                     \
                                                                                \
     SET_HV(below_have + 1);                                                    \
   })

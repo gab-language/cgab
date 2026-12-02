@@ -2017,8 +2017,8 @@ struct gab_use_argt {
  * @param args The arguments.
  * @return A gab value pair:
  */
-GAB_API union gab_value_pair gab_use(struct gab_triple gab,
-                                     struct gab_use_argt args);
+GAB_API union gab_value_pair gab_tuse(struct gab_triple gab,
+                                      struct gab_use_argt args);
 
 /**
  * @brief Check if an engine has a module by name.
@@ -2027,7 +2027,8 @@ GAB_API union gab_value_pair gab_use(struct gab_triple gab,
  * @param name The name of the import.
  * @returns The module's results if it exists, nullptr otherwise.
  */
-GAB_API gab_value gab_segmodat(struct gab_eg *eg, const char *name);
+GAB_API union gab_value_pair
+gab_segmodat(struct gab_eg *eg, const char *package, const char *module);
 
 /**
  * @brief Put a module into the engine's import table.
@@ -2040,8 +2041,10 @@ GAB_API gab_value gab_segmodat(struct gab_eg *eg, const char *name);
  * @param values The values returned by the module.
  * @returns The module if it was added, nullptr otherwise.
  */
-GAB_API gab_value gab_segmodput(struct gab_eg *eg, const char *name,
-                                gab_value module);
+GAB_API union gab_value_pair gab_segmodput(struct gab_eg *eg,
+                                           const char *package,
+                                           const char *module,
+                                           union gab_value_pair result);
 
 /**
  * @class gab_parse_argt
