@@ -27,7 +27,7 @@
 GAB_DYNLIB_NATIVE_FN(fib, await) {
   gab_value fib = gab_arg(0);
 
-  union gab_value_pair res = gab_tfibawait(gab, fib, 0);
+  union gab_value_pair res = gab_tfibawait(gab, fib);
 
   if (res.status == gab_ctimeout)
     return (union gab_value_pair){{gab_ctimeout, fib}};
