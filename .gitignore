@@ -27,3 +27,4 @@ key_pubkey.pem
 /vendor/duckdb.hpp
 /vendor/duckdb.cpp
 /eout
+/.nrepl-port
