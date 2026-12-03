@@ -382,7 +382,7 @@ end)
 blocks\make_fail\test: .def (t :: do
   (ok b) := Blocks.make(\[1] \[])
 
-  t.expect(ok ==: ok:)
+  t.expect(ok ==: err:)
 end)
 
 Point := { x: nil:, y: nil: }?

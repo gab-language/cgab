@@ -18,7 +18,6 @@ github.com/gab-language/cgab@0.1.7:Atoms
 github.com/gab-language/cgab@0.1.7:Specs
 github.com/gab-language/cgab@0.1.7:Transducers
 github.com/gab-language/cgab@0.1.7:Tests
-github.com/gab-language/cgab@0.1.7:Dbrow
-github.com/gab-language/cgab@0.1.7:Sqlite
+github.com/gab-language/cgab@0.1.7:DbRow
 github.com/gab-language/cgab@0.1.7:Zstd
 github.com/gab-language/cgab@0.1.7:Ui
