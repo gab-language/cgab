@@ -648,7 +648,7 @@ GAB_DYNLIB_NATIVE_FN(system, use) {
 
   if (reentrant) {
     gab_assert(gab_valisfib(reentrant), "Reentrant shall be fiber");
-    mod = gab_tfibawait(gab, reentrant, 1);
+    mod = gab_tfibawait(gab, reentrant);
   } else {
     gab_value package = gab_arg(1);
     if (gab_valkind(package) != kGAB_STRING)

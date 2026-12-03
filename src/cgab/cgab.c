@@ -2696,6 +2696,8 @@ GAB_API union gab_value_pair gab_create(struct gab_create_argt args,
     if (res.status == gab_ctimeout)
       res = gab_fibawait(gab, res.vresult);
 
+    gab_segmodput(gab.eg, pkg->package, pkg->module, res);
+
     // If any of these uses fail, return the failure.
     if (res.status != gab_ok)
       return res;
@@ -7227,50 +7229,28 @@ GAB_INTERNAL union gab_value_pair __gab_fibresult(gab_value fiber) {
   }
 }
 
-GAB_API union gab_value_pair gab_tfibawait(struct gab_triple gab, gab_value f,
-                                           uint64_t tries) {
-  gab_precondition(gab_valisfib(f), "Invalid kind");
-
-  uint64_t sofar = 0;
-
-  while (!gab_fibisdone(f)) {
-    switch (gab_yield(gab)) {
-    case sGAB_COLL:
-      gab_gcepochnext(gab);
-      gab_sigpropagate(gab);
-      break;
-    case sGAB_TERM:
-      return (union gab_value_pair){{gab_cinvalid, f}};
-    default:
-      break;
-    }
-
-    sofar++;
-    if (sofar > tries)
-      return (union gab_value_pair){{gab_ctimeout, f}};
-  }
-
+GAB_API union gab_value_pair gab_tfibawait(struct gab_triple gab, gab_value f) {
   return __gab_fibresult(f);
 }
 
 GAB_API union gab_value_pair gab_fibawait(struct gab_triple gab, gab_value f) {
-  // When not on the main thread, just block
-  if (gab.wkid != 1)
-    return gab_tfibawait(gab, f, -1);
+  gab_precondition(
+      gab.wkid == 1,
+      "Blocking fiber wait may only be called from the main thread.");
 
-  // When already running gab code, just block
-  if (__gab_jbisrunning(gab, gab.eg->jobs + gab.wkid))
-    return gab_tfibawait(gab, f, -1);
+  gab_precondition(!__gab_jbisrunning(gab, gab.eg->jobs + gab.wkid),
+                   "Blocking fiber wait may not be called while the engine is "
+                   "already stepping.");
 
   // At this point, we are safe to do some work.
   for (;;) {
-    union gab_value_pair res = gab_tfibawait(gab, f, 1);
+    union gab_value_pair res = gab_tfibawait(gab, f);
 
     if (res.status != gab_ctimeout)
       return __gab_fibresult(f);
 
     if (gab_step(gab))
-      return gab_tfibawait(gab, f, 1);
+      return gab_tfibawait(gab, f);
   }
 
   gab_unreachable("Should not break out of above loop");
@@ -13625,7 +13605,7 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
     if (reentrant) {                                                           \
       gab_assert(gab_valisfib(reentrant), "Reentrant shall be fiber");         \
                                                                                \
-      mod = gab_tfibawait(GAB(), reentrant, 1);                                \
+      mod = gab_tfibawait(GAB(), reentrant);                                   \
                                                                                \
     } else {                                                                   \
       bool should_reload = have > 1 ? PEEK_N(have - 1) == gab_true : false;    \

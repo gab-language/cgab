@@ -1784,8 +1784,26 @@ GAB_API int64_t gab_npsprintf(char *dst, uint64_t n, const char *prefix,
  */
 GAB_API uint64_t gab_eglen(struct gab_eg *eg);
 
+/**
+ * @brief Get the number of workers currently alive in the engine.
+ *
+ * NOTE: This is just a snapshot - the state may change immediately before/after
+ * this functions returns.
+ *
+ * As a result, it is generally not a good idea to branch off this.
+ */
 GAB_API int32_t gab_njobs(struct gab_triple gab);
 
+/**
+ * @brief Step the gab engine on this worker thread.
+ *
+ * If you want to intersperse doing some gab work on the main thread, use this.
+ *
+ * The cgab api will do this automatically for you if you call a blocking
+ * function on the main thread, such as:
+ *
+ * gab_fibawait, gab_chnput, gab_chntake.
+ */
 GAB_API bool gab_step(struct gab_triple gab);
 
 /**
@@ -1794,10 +1812,16 @@ GAB_API bool gab_step(struct gab_triple gab);
 GAB_API uint64_t gab_egalive(struct gab_eg *eg);
 
 /**
- * @brief Signal to the scheduler that a worker has made progress
+ * @brief Signal to the scheduler that the current worker has made progress.
+ *
+ * This is useful mostly for natives, as they will then be able to repeatedly
+ * yield without causing the worker to wait.
  */
 GAB_API void gab_jbworked(struct gab_triple gab);
 
+/**
+ * @brief Convenient helper for
+ */
 GAB_API uint64_t gab_jblen(struct gab_triple gab, uint32_t wkid);
 
 /**
@@ -3543,11 +3567,10 @@ GAB_API union gab_value_pair gab_fibawait(struct gab_triple gab,
  *
  * @param gab   The engine
  * @param fiber The fiber
- * @param tries The number of tries
  * @return The result of executing the fiber.
  */
 GAB_API union gab_value_pair gab_tfibawait(struct gab_triple gab,
-                                           gab_value fiber, uint64_t tries);
+                                           gab_value fiber);
 
 /*
  * @brief Kill the given fiber. Termination is not *immediate*, but will
