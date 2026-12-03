@@ -510,7 +510,7 @@ union gab_value_pair gab_use_zip_source(struct gab_triple gab, const char *path,
     return gab_panicf(gab, "Failed to load module: $", gab_string(gab, estr));
   }
 
-  union gab_value_pair fiber = gab_exec(gab, (struct gab_exec_argt){
+  union gab_value_pair fiber = gab_aexec(gab, (struct gab_exec_argt){
                                                  .monitor = _monitor,
                                                  .name = path,
                                                  .source_len = sz,
@@ -522,7 +522,10 @@ union gab_value_pair gab_use_zip_source(struct gab_triple gab, const char *path,
                                              });
   a_char_destroy(src);
 
-  return fiber;
+  return (union gab_value_pair){{
+      fiber.status == gab_cvalid ? gab_ctimeout : gab_cinvalid,
+      fiber.vresult,
+  }};
 }
 
 union gab_value_pair gab_use_data(struct gab_triple gab, const char *path,
