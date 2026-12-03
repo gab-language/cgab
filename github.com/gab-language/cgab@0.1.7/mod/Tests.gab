@@ -21,7 +21,7 @@ Colors := {
 
 Spacer := [ box: { width\grow: 10 } [] ]
 
-how := tui:
+how := hui:
 
 Ui
   .run(how events app)
@@ -89,10 +89,6 @@ Behavior := test\behavior:.defclass(
   expect: (lhs cmp rhs) :: do
     # Run the comparison of the expect
     assertion\outcome := cmp .test\compare (lhs, rhs)
-
-    (how == hui: & assertion\outcome.!) .then () :: do
-      'Assertion failed: $ $ $'.panicf(lhs, cmp, rhs)
-    end
 
     path := self.test\path
 
@@ -500,3 +496,35 @@ events
 
 app.close
 events.close
+
+(how := hui:) .then () :: do
+  suites := Suites.atom\deref
+
+  failed_suites := suites.filter((suite name) :: do
+    bhvs := suite.suite\behaviors.filter((bhv) :: do
+      asns := bhv.behavior\assertions.filter((asn) :: do
+        asn.assertion\outcome.!
+      end).take 1
+
+      asns.is\empty.!
+    end)
+
+    bhvs.is\empty.!
+  end)
+
+  failed_suites.each((suite) :: do
+    suite.suite\behaviors.each((bhv bhvname) :: do
+      bhv.behavior\assertions.each((asn) :: do
+        asn.assertion\outcome.! .then () :: do
+          meta := asn.assertion\meta
+          '$/$ $ $ $\n'.printf(suite.suite\name, bhvname meta.lhs, meta.cmp, meta.rhs)
+        end
+      end)
+    end)
+  end)
+
+  failed_suites.is\empty.! .then () :: do
+    'Tests Failed'.panicf()
+  end
+
+end

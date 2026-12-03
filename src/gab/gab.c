@@ -655,11 +655,11 @@ GAB_DYNLIB_NATIVE_FN(system, use) {
       return gab_pktypemismatch(gab, package, kGAB_STRING);
 
     mod = gab_tuse(gab, (struct gab_use_argt){
-                           .spackage_name = gab_strdata(&package),
-                           .len = _nargs,
-                           .argv = _vargs,
-                           .sargv = _sargs,
-                       });
+                            .spackage_name = gab_strdata(&package),
+                            .len = _nargs,
+                            .argv = _vargs,
+                            .sargv = _sargs,
+                        });
   }
 
   if (mod.status == gab_ctimeout) {
@@ -764,7 +764,7 @@ gab_value build_process_module(struct gab_triple gab, uint64_t nargs,
           {
               gab_message(gab, "use"),
               SystemModule,
-              gab_snative(gab, "ues", gab_mod_system_use),
+              gab_snative(gab, "use", gab_mod_system_use),
           }, );
 
   free((void *)tmp);
@@ -893,11 +893,11 @@ int run_bundle(const char *mod, uint64_t argc, const char **argv) {
 
   union gab_value_pair run_res =
       gab_tuse(_gab, (struct gab_use_argt){
-                        .spackage_name = module_to_load,
-                        .len = _nargs,
-                        .sargv = _sargs,
-                        .argv = _vargs,
-                    });
+                         .spackage_name = module_to_load,
+                         .len = _nargs,
+                         .sargv = _sargs,
+                         .argv = _vargs,
+                     });
 
   if (!check_and_printerr(&run_res))
     return gab_destroy(_gab), 1;
@@ -930,12 +930,12 @@ int run_file(const char *package, uint64_t flags, uint32_t wait, uint64_t jobs,
   init_args(res, modules, nmodules);
 
   union gab_value_pair run_res = gab_tuse(_gab, (struct gab_use_argt){
-                                                   .flags = flags,
-                                                   .spackage_name = package,
-                                                   .len = _nargs,
-                                                   .sargv = _sargs,
-                                                   .argv = _vargs,
-                                               });
+                                                    .flags = flags,
+                                                    .spackage_name = package,
+                                                    .len = _nargs,
+                                                    .sargv = _sargs,
+                                                    .argv = _vargs,
+                                                });
 
   if (!check_and_printerr(&run_res))
     return gab_destroy(_gab), 1;
