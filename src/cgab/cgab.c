@@ -2098,6 +2098,21 @@ enum __gab_jbstep_k {
 
 GAB_INTERNAL uint8_t __gab_fibop(gab_value fiber);
 
+void gab_jbworked(struct gab_triple gab) {
+  // fprintf(stderr, "MARKED WORKED %u WITH %lu\n",
+  //         gab.eg->jobs[gab.wkid].consecutive_yields,
+  //         q_gab_value_len(&gab.eg->jobs[gab.wkid].internal_working_queue));
+  // gab.eg->jobs[gab.wkid].consecutive_yields = 0;
+}
+
+uint64_t gab_jblen(struct gab_triple gab, uint32_t wkid) {
+  uint64_t len = 0;
+  len += q_gab_value_len(&gab.eg->jobs[wkid].internal_working_queue);
+  len += q_gab_value_dyn_len(&gab.eg->jobs[wkid].internal_waiting_queue);
+  len += q_gab_value_dyn_len(&gab.eg->jobs[wkid].external_waiting_queue);
+  return len;
+}
+
 GAB_INTERNAL enum __gab_jbstep_k __gab_jbstep(struct gab_triple gab,
                                               struct gab_job *job) {
   switch (gab_yield(gab)) {
@@ -2202,7 +2217,7 @@ GAB_INTERNAL enum __gab_jbstep_k __gab_jbstep(struct gab_triple gab,
                               "off the front of the queue.");
 
 #if cGAB_LOG_EG
-  gab_fprintf(stdout, "($) EXECUTED: $ -> $ $\n", gab_number(gab.wkid), fiber,
+  gab_fprintf(stderr, "($) EXECUTED: $ -> $ $\n", gab_number(gab.wkid), fiber,
               res.status, gab_number(GAB_VAL_TO_FIBER(fiber)->backoff));
 #endif
 
@@ -7278,11 +7293,6 @@ GAB_API bool gab_step(struct gab_triple gab) {
 
   if ((job->backoff = (job->backoff + 1) * (res == kGAB_JBSTEP_NONE)))
     __gab_jbcndwait(gab, job);
-
-  // if ((job->backoff = (job->backoff + 1) * (res == kGAB_JBSTEP_NONE)))
-  //   thrd_sleep(
-  //       &(const struct timespec){.tv_nsec =
-  //       __gab_calcbackoffns(job->backoff)}, nullptr);
 
   return false;
 }
@@ -13012,11 +13022,13 @@ GAB_INTERNAL union gab_value_pair __gab_vmexec(struct gab_triple gab,
   struct gab_ofiber *fiber = GAB_VAL_TO_FIBER(f);
 
   gab_assert(fiber->vm.kb, "Shall have constant table");
-  gab_assert(fiber->vm.ip, "Shall have ip");
 
   if (gab_fibisdone(f))
     return OP_MONITOR_HANDLER(&gab, &fiber->vm, fiber->vm.ip, fiber->vm.kb,
                               fiber->vm.fp, fiber->vm.sp);
+
+  gab_assert(fiber->vm.ip, "Shall have ip");
+  gab_assert(fiber->vm.ip != (uint8_t *)FRAME_IP, "Shall have ip");
 
   gab_precondition(gab_valkind(f) == kGAB_FIBER,
                    "Only gab\\fiber shall be exec'd. Not a value of type: %d",
@@ -13753,6 +13765,7 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
 
 #define STORE()                                                                \
   ({                                                                           \
+    gab_verify(IP() && IP() != (uint8_t *)FRAME_IP, "Invalid IP");             \
     STORE_SP();                                                                \
     STORE_FP();                                                                \
     STORE_IP();                                                                \
@@ -14228,7 +14241,8 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
       VM_OK();                                                                 \
     }                                                                          \
                                                                                \
-    gab_verify(RETURN_IP() != nullptr, "Shall not return to nullptr ip");      \
+    gab_verify(RETURN_IP() && RETURN_IP() != (uint8_t *)FRAME_IP,              \
+               "Shall not return to nullptr ip");                              \
                                                                                \
     LOAD_FRAME();                                                              \
                                                                                \
@@ -14513,10 +14527,10 @@ GAB_API struct gab_ofiber *getthisfiber(struct gab_triple gab) {
  */
 // This can't use VM_TERM because that returns to OP_MONITOR
 CASE_CODE(MONITOR) {
-
   gab_assert(gab_fibisdone(FIBER()),
              "Fiber %p must be done if entering monitor on worker %i",
              gab_valtoo(FIBER()), GAB().wkid);
+
   gab_value channel = GAB_VAL_TO_FIBER(FIBER())->monitor;
 
   if (!gab_valischn(channel)) {
@@ -14541,7 +14555,7 @@ CASE_CODE(MONITOR) {
 
   if (REENTRANT() && REENTRANT() != gab_ctimeout) {
     if (!gab_chnisclosed(channel) && gab_chnmatches(channel, REENTRANT()))
-      VM_YIELD(REENTRANT(), 1);
+      VM_YIELD(REENTRANT(), 0);
 
     RESET_YIELDED();
     /* Reset the stack before returning */
@@ -14563,21 +14577,17 @@ CASE_CODE(MONITOR) {
     return __gab_fibresult(FIBER());
   case gab_ctimeout:
     /* The put timed-out */
-    VM_YIELD(gab_ctimeout, 1);
+    VM_YIELD(gab_ctimeout, 0);
   case gab_cundefined:
     /* The put failed because the channel is closed.*/
     RESET_YIELDED();
     return __gab_fibresult(FIBER());
   default:
-    // flockfile(stderr);
-    // for (uint64_t i = 0; i < have; i++)
-    //   gab_fprintf(stderr, "$: $\n", gab_number(i), PEEK_N(have - i));
-    // funlockfile(stderr);
 
     gab_assert(gab_valkind(r) == kGAB_NUMBER,
                "Expected to yield a number token here, not %u", gab_valkind(r));
     /* The put succeeded, we must yield until it completes.*/
-    VM_YIELD(r, 1);
+    VM_YIELD(r, 0);
   }
 }
 

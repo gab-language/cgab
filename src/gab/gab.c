@@ -1555,7 +1555,7 @@ int busywait_handler(struct command_arguments *args) {
     args->argc--;
   }
 
-  uint32_t nwait = 0;
+  uint32_t nwait = 1;
 
   if (!strcmp(arg, "none"))
     goto fin;

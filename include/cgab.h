@@ -260,7 +260,7 @@
  * using as much cpu as the os allows.
  */
 #ifndef cGAB_DEFAULT_WAIT_NS
-#define cGAB_DEFAULT_WAIT_NS 50000
+#define cGAB_DEFAULT_WAIT_NS 20000
 #endif
 
 /*
@@ -1792,6 +1792,13 @@ GAB_API bool gab_step(struct gab_triple gab);
  * @brief return the number of jobs currently alive.
  */
 GAB_API uint64_t gab_egalive(struct gab_eg *eg);
+
+/**
+ * @brief Signal to the scheduler that a worker has made progress
+ */
+GAB_API void gab_jbworked(struct gab_triple gab);
+
+GAB_API uint64_t gab_jblen(struct gab_triple gab, uint32_t wkid);
 
 /**
  * @brief Give the engine ownership of the values.

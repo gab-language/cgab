@@ -21,7 +21,7 @@ Colors := {
 
 Spacer := [ box: { width\grow: 10 } [] ]
 
-how := gui:
+how := tui:
 
 Ui
   .run(how events app)
@@ -259,8 +259,9 @@ handle\keyup: .defcase {
 }
 
 handle\key: .defcase {
-  down: (msg ev model) :: msg.handle\keyup(ev model)
-  up: (msg ev model) :: msg.handle\keydown(ev model)
+  down: (msg ev model) :: model
+  up: (msg ev model) :: model
+  char: (msg ev model) :: msg.handle\keydown(ev model)
 }
 
 handle\type: .defcase {
@@ -497,5 +498,5 @@ events
     |> Transducers.map(app :: app.app\view)
   )
 
-#app.close
-#events.close
+app.close
+events.close
