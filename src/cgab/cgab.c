@@ -636,7 +636,14 @@ struct gab_eg {
   _Atomic struct gab_sig {
     int32_t mask;
     int8_t schedule;
-    int8_t signal;
+
+    enum gab_signal signal;
+
+    enum gab_signal_state : int8_t {
+      kGAB_SIGNAL_NONE,
+      kGAB_SIGNAL_TRY,
+      kGAB_SIGNAL_ACK
+    } state;
   } sig;
 
   // Synchronization field for waking the GC
@@ -722,6 +729,20 @@ struct gab_eg {
     } buffers[kGAB_NBUF][GAB_GCNEPOCHS];
   } jobs[];
 };
+
+#define GAB_SIGNAL_NONE(mask)                                                  \
+  ((struct gab_sig){mask, -1, sGAB_IGN, kGAB_SIGNAL_NONE})
+
+#define GAB_SIGNAL_TRY(mask, signal, wkid)                                     \
+  ((struct gab_sig){mask, wkid, signal, kGAB_SIGNAL_TRY})
+
+#define GAB_SIGNAL_ACK(sig)                                                    \
+  ((struct gab_sig){sig.mask, sig.schedule, sig.signal, kGAB_SIGNAL_ACK})
+
+#define GAB_SIGNAL_NEXT(sig, schedule)                                         \
+  ((struct gab_sig){sig.mask, schedule, sig.signal, sig.state})
+
+#define GAB_SIGNAL_ISACK(sig) (sig.state == kGAB_SIGNAL_ACK)
 
 GAB_API void gab_gccreate(struct gab_triple gab);
 
@@ -1905,6 +1926,7 @@ GAB_INTERNAL void __gab_jbalive(struct gab_triple gab, int32_t wkid) {
         .schedule = sig.schedule,
         .signal = sig.signal,
         .mask = sig.mask | (1 << wkid),
+        .state = sig.state,
     };
 
     gab_assert(
@@ -1946,6 +1968,7 @@ GAB_INTERNAL void __gab_jbunalive(struct gab_triple gab, int32_t wkid) {
         .schedule = sig.schedule,
         .signal = sig.signal,
         .mask = sig.mask & ~(1 << wkid),
+        .state = sig.state,
     };
 
     gab_assert(
@@ -2010,15 +2033,14 @@ int32_t __gab_jbgc(void *data) {
       // Try to read a signal, whether we timed-out or succeeded
       struct gab_sig sig = atomic_load(&gab.eg->sig);
 
-      gab_assert(
-          sig.schedule == -2,
-          "Schedule should be -2 before gc thread acknowledges signal. Saw: %i",
-          sig.schedule);
+      gab_assert(sig.state == kGAB_SIGNAL_TRY,
+                 "SIGNAL should be in TRY state, not %u", sig.state);
 
-      struct gab_sig expected = {sig.mask, -2, sig.signal};
-      struct gab_sig desired = {sig.mask, -1, sig.signal};
-      if (atomic_compare_exchange_weak(&gab.eg->sig, &expected, desired))
+      struct gab_sig desired = GAB_SIGNAL_ACK(sig);
+      if (atomic_compare_exchange_weak(&gab.eg->sig, &sig, desired)) {
+        gab_signext(gab, sig.schedule);
         break;
+      }
 
       gab_busywait(gab);
     }
@@ -2446,6 +2468,7 @@ GAB_INTERNAL struct gab_job *__gab_jbnext(struct gab_triple gab) {
 
     struct gab_sig next = {
         .schedule = sig.schedule,
+        .state = sig.state,
         .signal = sig.signal,
         .mask = sig.mask | (1 << idx),
     };
@@ -2521,14 +2544,16 @@ GAB_API union gab_value_pair gab_create(struct gab_create_argt args,
   eg->wait = args.wait ? args.wait : cGAB_DEFAULT_WAIT_NS;
   eg->len = actual_njobs;
   eg->hash_seed = time(nullptr);
-  atomic_init(&eg->sig, (struct gab_sig){0, -1, 0});
+  atomic_init(&eg->sig, GAB_SIGNAL_NONE(0));
 
   // The only non-zero initialization that jobs need is epoch = 1
   for (uint64_t i = 0; i < eg->len; i++)
     eg->jobs[i].epoch = 1;
 
+  /* Signal handlers may be called while we hold the lock. */
+  mtx_init(&eg->gc_mtx, mtx_recursive);
+
   mtx_init(&eg->sources_mtx, mtx_plain);
-  mtx_init(&eg->gc_mtx, mtx_plain);
   mtx_init(&eg->global_work_mtx, mtx_plain);
   mtx_init(&eg->modules_mtx, mtx_plain);
 
@@ -4131,7 +4156,7 @@ GAB_API inline bool gab_signaling(struct gab_triple gab) {
   /*printf("SCHEDULE: %i, SIGNALING: %d\n", gab.eg->sig.schedule,
    * gab.eg->sig.schedule >= 0);*/
   struct gab_sig sig = atomic_load(&gab.eg->sig);
-  return sig.signal;
+  return sig.state != kGAB_SIGNAL_NONE;
 }
 
 GAB_API inline bool gab_signext(struct gab_triple gab, int wkid) {
@@ -4144,7 +4169,10 @@ GAB_API inline bool gab_signext(struct gab_triple gab, int wkid) {
     fprintf(stderr, "(%i) TRY NEXT %i: against %b\n", gab.wkid, wkid, sig.mask);
 #endif
 
-    gab_precondition(sig.schedule != wkid, "Redundant call");
+    // if (sig.schedule == wkid) {
+    //   gab_assert(__gab_jbisalive(gab, wkid), "Job should be alive");
+    //   return true;
+    // }
 
     if (!sig.mask)
       return true;
@@ -4160,20 +4188,15 @@ GAB_API inline bool gab_signext(struct gab_triple gab, int wkid) {
     // The 0th job is the GC job, we will wrap around
     // and begin the gc last.
     if (wkid >= gab.eg->len) {
-      struct gab_sig next = {
-          .mask = sig.mask,
-          .schedule = 0,
-          .signal = sig.signal,
-      };
-
-      gab_assert(next.signal != sGAB_IGN, "Should have a signal to propagate");
+      gab_assert(sig.signal != sGAB_IGN, "Should have a signal to propagate");
 
 #if cGAB_LOG_EG
       fprintf(stderr, "(%i) TRY WRAP NEXT %i: against %b\n", gab.wkid, 0,
               sig.mask);
 #endif
 
-      if (atomic_compare_exchange_weak(&gab.eg->sig, &sig, next))
+      if (atomic_compare_exchange_weak(&gab.eg->sig, &sig,
+                                       GAB_SIGNAL_NEXT(sig, 0)))
         return true;
       else
         continue;
@@ -4188,12 +4211,6 @@ GAB_API inline bool gab_signext(struct gab_triple gab, int wkid) {
 
       gab_assert(sig.mask & (1 << n),
                  "The working we're signalling for should be alive.");
-
-      struct gab_sig next = {
-          .mask = sig.mask,
-          .schedule = n,
-          .signal = sig.signal,
-      };
 
       uint32_t last_job = n ? n : gab.eg->len;
 
@@ -4213,28 +4230,24 @@ GAB_API inline bool gab_signext(struct gab_triple gab, int wkid) {
           gab.eg->jobs[i].epoch++;
         }
 
-      gab_assert(next.signal != sGAB_IGN, "Next signal should not be ignore");
+      gab_assert(sig.signal != sGAB_IGN, "Next signal should not be ignore");
 
-      if (atomic_compare_exchange_weak(&gab.eg->sig, &sig, next))
+      if (atomic_compare_exchange_weak(&gab.eg->sig, &sig,
+                                       GAB_SIGNAL_NEXT(sig, n)))
         return true;
       else
         continue;
     }
 
-    if (sig.schedule < (int8_t)wkid) {
-      struct gab_sig next = {
-          .mask = sig.mask,
-          .schedule = wkid,
-          .signal = sig.signal,
-      };
-
+    if (sig.schedule <= (int8_t)wkid) {
 #if cGAB_LOG_EG
       fprintf(stderr, "(%i) (%b) TRY NEXT %u\n", gab.wkid, sig.mask, wkid);
 #endif
 
-      gab_assert(next.signal != sGAB_IGN, "Next signal should not be ignore");
+      gab_assert(sig.signal != sGAB_IGN, "Next signal should not be ignore");
 
-      if (atomic_compare_exchange_weak(&gab.eg->sig, &sig, next))
+      if (atomic_compare_exchange_weak(&gab.eg->sig, &sig,
+                                       GAB_SIGNAL_NEXT(sig, wkid)))
         return true;
       else
         continue;
@@ -4247,10 +4260,13 @@ GAB_API inline bool gab_sigclear(struct gab_triple gab) {
     gab_busywait(gab);
 
     struct gab_sig sig = atomic_load(&gab.eg->sig);
-    struct gab_sig exp = (struct gab_sig){sig.mask, 0, sig.signal};
-    struct gab_sig next = (struct gab_sig){sig.mask, -1, sGAB_IGN};
 
-    if (atomic_compare_exchange_weak(&gab.eg->sig, &exp, next)) {
+    gab_assert(sig.schedule == 0, "The schedule should have reached 0");
+    gab_assert(sig.state == kGAB_SIGNAL_ACK,
+               "The signal should have been acked");
+
+    if (atomic_compare_exchange_weak(&gab.eg->sig, &sig,
+                                     GAB_SIGNAL_NONE(sig.mask))) {
 #if cGAB_LOG_EG
       fprintf(stderr, "(%i) CLEAR %i\n", gab.wkid, sig.signal);
 #endif
@@ -4272,7 +4288,6 @@ GAB_API inline bool gab_signal(struct gab_triple gab, enum gab_signal s,
     gab_busywait(gab);
 
     struct gab_sig sig = atomic_load(&gab.eg->sig);
-    struct gab_sig none = {sig.mask, -1, sGAB_IGN};
 
     if (sig.signal == s)
       return true;
@@ -4293,8 +4308,9 @@ GAB_API inline bool gab_signal(struct gab_triple gab, enum gab_signal s,
 #if cGAB_LOG_EG
     fprintf(stderr, "(%i) TRYSIGNAL %i TO %b\n", gab.wkid, s, sig.mask);
 #endif
+    struct gab_sig none = GAB_SIGNAL_NONE(sig.mask);
     if (atomic_compare_exchange_weak(&gab.eg->sig, &none,
-                                     ((struct gab_sig){sig.mask, -2, s}))) {
+                                     GAB_SIGNAL_TRY(sig.mask, s, wkid))) {
 #if cGAB_LOG_EG
       fprintf(stderr, "(%i) SIGNAL %i TO %b\n", gab.wkid, s, sig.mask);
 #endif
@@ -4309,8 +4325,8 @@ GAB_API inline bool gab_signal(struct gab_triple gab, enum gab_signal s,
         if (res == thrd_error)
           continue;
 
-        gab_assert(res == thrd_success, "Can't fail to signal gc thread");
         res = cnd_signal(&gab.eg->gc_cnd);
+        gab_assert(res == thrd_success, "Can't fail to signal gc thread");
 
         /* Always unlock. We either signal, or release for next try */
         mtx_unlock(&gab.eg->gc_mtx);
@@ -4318,19 +4334,7 @@ GAB_API inline bool gab_signal(struct gab_triple gab, enum gab_signal s,
         if (res != thrd_success)
           continue;
 
-        for (;;) {
-          struct gab_sig sig = atomic_load(&gab.eg->sig);
-
-          /* acknowledgment received */
-          if (sig.schedule == -1)
-            return gab_signext(gab, wkid);
-
-          /* Whole thang dead */
-          if (!__gab_jbisalive(gab, 0))
-            return true;
-
-          gab_busywait(gab);
-        }
+        return true;
       }
     }
   }
@@ -4685,8 +4689,8 @@ GAB_API void __gab_objdestroy(struct gab_triple gab, struct gab_obj *self) {
   }
   case kGAB_SHAPE:
   case kGAB_SHAPELIST: {
-    gab_verify(mtx_trylock(&gab.eg->gc_mtx) == thrd_busy,
-               "This thread must be holding the gc_mtx already.");
+    // gab_verify(mtx_trylock(&gab.eg->gc_mtx) == thrd_busy,
+    //            "This thread must be holding the gc_mtx already.");
     // TODO @cgab @opt: Shapes aren't guaranteed to be in here, if they were
     // created intermittently.
     d_shapes_remove(&gab.eg->shapes, (struct gab_oshape *)self);
@@ -4694,8 +4698,8 @@ GAB_API void __gab_objdestroy(struct gab_triple gab, struct gab_obj *self) {
     break;
   }
   case kGAB_STRING: {
-    gab_verify(mtx_trylock(&gab.eg->gc_mtx) == thrd_busy,
-               "This thread must be holding the gc_mtx already.");
+    // gab_verify(mtx_trylock(&gab.eg->gc_mtx) == thrd_busy,
+    //            "This thread must be holding the gc_mtx already.");
     d_strings_remove(&gab.eg->strings, (struct gab_ostring *)self);
     // gab_assert(removed, "Must succeed in removing string");
     break;
@@ -7262,7 +7266,7 @@ GAB_API bool gab_step(struct gab_triple gab) {
   gab_precondition(gab.wkid == 1, "May only step from main thread");
 
   if (!__gab_jbisalive(gab, gab.wkid))
-    return __gab_jbbail(gab, gab.eg->jobs + gab.wkid), true;
+    return true;
 
   enum __gab_jbstep_k res = __gab_jbstep(gab, gab.eg->jobs + gab.wkid);
 

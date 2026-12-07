@@ -1569,6 +1569,11 @@ enum gab_flags {
   fGAB_WITHOLD_ERR = 1 << 6,
 };
 
+enum gab_signal : int8_t {
+  sGAB_IGN = 0,
+  sGAB_COLL,
+  sGAB_TERM,
+};
 /**
  * @class gab_create_argt
  */
@@ -3986,12 +3991,6 @@ GAB_API gab_value gab_vmmsg(struct gab_vm *vm);
  */
 GAB_API_INLINE gab_value gab_thisvmmsg(struct gab_triple gab) {
   return gab_vmmsg(gab_thisvm(gab));
-};
-
-enum gab_signal {
-  sGAB_IGN = 0,
-  sGAB_COLL,
-  sGAB_TERM,
 };
 
 /**
