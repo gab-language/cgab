@@ -2014,6 +2014,8 @@ numbers := input.to\seq\split('\n').collect([] Transducers.map((v) :: (v.as\inte
   () :: self++
 }
 
-set := numbers.reduce({} (a v k) :: do '$ $\n'.printf(k v); a .put_by(k ~++:) end)
+set := numbers.reduce({} (a v k) :: do a .put_by(v ~++:) end)
+
+set.map(cons:.to\block).sort()
 
 set.println

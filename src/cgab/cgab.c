@@ -736,11 +736,8 @@ struct gab_eg {
 #define GAB_SIGNAL_TRY(mask, signal, wkid)                                     \
   ((struct gab_sig){mask, wkid, signal, kGAB_SIGNAL_TRY})
 
-#define GAB_SIGNAL_ACK(sig)                                                    \
-  ((struct gab_sig){sig.mask, sig.schedule, sig.signal, kGAB_SIGNAL_ACK})
-
 #define GAB_SIGNAL_NEXT(sig, schedule)                                         \
-  ((struct gab_sig){sig.mask, schedule, sig.signal, sig.state})
+  ((struct gab_sig){sig.mask, schedule, sig.signal, kGAB_SIGNAL_ACK})
 
 #define GAB_SIGNAL_ISACK(sig) (sig.state == kGAB_SIGNAL_ACK)
 
@@ -2029,21 +2026,19 @@ int32_t __gab_jbgc(void *data) {
     if (res == thrd_timedout)
       continue;
 
-    for (;;) {
-      // Try to read a signal, whether we timed-out or succeeded
-      struct gab_sig sig = atomic_load(&gab.eg->sig);
+#if cGAB_LOG_EG
+    fprintf(stderr, "[GCWORKER] EXPECTING\n");
+#endif
 
-      gab_assert(sig.state == kGAB_SIGNAL_TRY,
-                 "SIGNAL should be in TRY state, not %u", sig.state);
+    // Try to read a signal, whether we timed-out or succeeded
+    struct gab_sig sig = atomic_load(&gab.eg->sig);
 
-      struct gab_sig desired = GAB_SIGNAL_ACK(sig);
-      if (atomic_compare_exchange_weak(&gab.eg->sig, &sig, desired)) {
-        gab_signext(gab, sig.schedule);
-        break;
-      }
+    gab_assert(sig.state == kGAB_SIGNAL_TRY,
+               "SIGNAL should be in TRY state, not %u", sig.state);
 
-      gab_busywait(gab);
-    }
+    bool result = gab_signext(gab, sig.schedule);
+
+    gab_assert(result, "SIGNEXT");
 
     // If we succeed, wait for the signal to arrive for us
 
@@ -2777,6 +2772,8 @@ GAB_API void gab_destroy(struct gab_triple gab) {
   // gab_sigclear(gab);
 
   // gab_gcloglen(gab);
+  gab_assert(!gab_signaling(gab), "NO signaling");
+
   res = gab_sigcoll(gab);
   while (gab_signaling(gab))
     gab_busywait(gab);
@@ -4149,7 +4146,7 @@ GAB_API gab_value gab_thisfibmsg(struct gab_triple gab) {
 
 GAB_API inline bool gab_sigwaiting(struct gab_triple gab) {
   struct gab_sig sig = atomic_load(&gab.eg->sig);
-  return sig.schedule == gab.wkid;
+  return sig.schedule == gab.wkid && sig.state == kGAB_SIGNAL_ACK;
 }
 
 GAB_API inline bool gab_signaling(struct gab_triple gab) {
@@ -4335,6 +4332,19 @@ GAB_API inline bool gab_signal(struct gab_triple gab, enum gab_signal s,
           continue;
 
         return true;
+        // for (;;) {
+        //   struct gab_sig sig = atomic_load(&gab.eg->sig);
+        //
+        //   /* acknowledgment received */
+        //   if (GAB_SIGNAL_ISACK(sig))
+        //     return gab_signext(gab, wkid);
+        //
+        //   /* Whole thang dead */
+        //   if (!__gab_jbisalive(gab, 0))
+        //     return true;
+        //
+        //   gab_busywait(gab);
+        // }
       }
     }
   }
