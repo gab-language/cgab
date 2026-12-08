@@ -14,6 +14,12 @@ env:
 
 jobs:
   build_artifacts:
+    # The ubuntu version is pinned here because
+    # They pin a specific version of binutils, and therefore
+    # a specific version of 'x86_64-w64-mingw32-dlltool'
+    # This is used when compiling c-modules. Newer versions
+    # output the formatted delaylib differently, which breaks
+    # the delay-loading strategy (for now.)
     runs-on: ubuntu-24.04
 
     steps:
