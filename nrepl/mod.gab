@@ -1,0 +1,216 @@
+Bencode := 'github.com/gab-language/cgab@0.1.7' .use 'Bencode'
+Io      := 'github.com/gab-language/cgab@0.1.7' .use 'Io'
+
+Session := nrepl\session: .defclass (default: {})
+
+ByteStream := stream\byte: .defclass (
+  stream\source:
+  default:
+  {
+    seq\init: _ :: do
+      (ok byte) := self.stream\source.stream\recv 1
+      (ok nil: byte)
+    end
+    seq\next: _ :: do
+      (ok byte) := self.stream\source.stream\recv 1
+      (ok nil: byte)
+    end
+  })
+
+ARGS_NAMES := \[Shapes, Messages, Strings, Binaries, Numbers, Blocks, Records, Fibers, Channels, Ranges, Transducers, Io]
+ARGS_VALS  := [Shapes, Messages, Strings, Binaries, Numbers, Blocks, Records, Fibers, Channels, Ranges, Transducers, Io]
+
+# Transforms a stream of input byte-data
+# Into a single bencode object.
+# Pulls bytes until a valid bencode value can be parsed.
+bencode\stream\xf := Transducers.map(b :: b.as\string.unwrap)
+  |> Transducers.reduce("" (l r) :: l + r)
+# |> Transducers.tap(d :: d.println)
+# |> Transducers.tap(d :: [d.as\bencode].println)
+  |> Transducers.drop_while(s :: s.as\bencode.ok.!)
+  |> Transducers.map(s :: s.as\bencode.unwrap)
+  |> Transducers.take(1)
+  |> Transducers.tap(m :: m.println)
+
+BencodeStream := stream\bencode:.defclass(
+  stream\byte:
+  default: {
+    seq\init: _ :: do
+      (ok, bencode) := self
+        .stream\byte
+        .collect("" bencode\stream\xf)
+        .at 1
+
+      '$ $'.sprintf(ok bencode).println
+
+      (ok nil: bencode)
+    end
+    seq\next: _ :: do
+      (ok, bencode) := self
+        .stream\byte
+        .collect("" bencode\stream\xf)
+        .at 1
+
+      '$ $'.sprintf(ok bencode).println
+
+      (ok nil: bencode)
+    end
+  })
+
+serve\code: .defcase {
+  ok: (block, server, req) :: do
+    ch := Channels.make
+
+    Fibers.make(block, :, ch)
+
+    (ch_status, status, fib, res*) := ch >!
+
+    (ok, session) := req.at session:
+
+    key := status.ok.and('value').or('ex')
+
+    res := status.ok.and(res).or(res.at 0 .unwrap)
+
+    server.put(response: {
+      'id' req.id
+      'session' session.or 'none'
+      'status' ['done' status.ok.and('ok').or('error') ]
+      key '$'.psprintf(res)
+    })
+  end
+  err: (err, server, req) :: do
+    (ok, session) := req.at session:
+
+    server.put(response: {
+      'id' req.id
+      'session' session.or 'none'
+      'status' ['done' 'error']
+      'ex' '$'.psprintf(err)
+    })
+  end
+}
+
+# Handled requests
+server\serve: .defcase {
+  clone: (server req) :: do
+
+    session := Messages.gen "nrepl-session" .to\string
+    
+    server
+      .put_via(sessions: session {})
+      .put(response: {
+        'id' req.at(id:).unwrap_or(none:)
+        'new-session' session
+        'status' ['done']
+      })
+  end
+  close: (server req) :: do
+    server
+      .put(response: {
+        'id' req.at(id:).unwrap_or(none:)
+        'status' ['done' 'session-closed']
+      })
+  end
+  eval: (server req) :: do
+    (ok, ast) := req.code.as\gab
+    ok
+      .then(() :: do
+        Blocks.make(\[] ast).serve\code(server req)
+      end)
+      .else(() :: do
+        ok.serve\code(ast server req)
+      end)
+  end
+  describe: (server req) :: do
+    server.put(response: {
+      'id' req.id
+      'status' ['done']
+      'aux' {}
+      'middleware' {}
+      'ops' {
+        'clone' {}
+        'describe' {}
+        'eval'  {}
+      }
+      'versions' {
+        'nrepl' {
+          'major' '1'
+          'minor' '5'
+          'incremental' '2'
+        }
+        'gab' {
+          'major' '0'
+          'minor' '0'
+          'incremental' '4'
+        }
+      }
+    })
+  end
+}
+
+# Unhandled requests
+server\serve: .def (server req) :: server
+
+monitor := Channels.make
+
+Server := nrepl\server: .defclass (
+  # Fields
+  sessions: sock: response: port:
+  # Constructor
+  (t, port) :: do
+      sock := Io.Sockets.make tcp: .unwrap
+
+      sock
+        .bind("::" port)
+        .unwrap
+
+      'Server bound to port $'.sprintf port .println
+
+      sock
+        .listen(5)
+        .unwrap
+
+      t.make({} sock nil: port)
+    end
+  # Methods
+  {
+    serve: (req) :: do
+      req.op.to\message.server\serve(self req)
+    end
+    listen: () :: do
+      server := self
+
+      'Server listening!'.println
+
+      portfile := Io.Files.make('.nrepl-port', create\trunc:).unwrap
+      portfile.stream\send(Strings.make(self.port).to\binary)
+
+      Fibers.make () :: do
+        # Accept out client
+        client := server.sock.accept.unwrap
+        'Client accepted!'.println
+        # Construct a BencodeStream from the client.
+        stream := BencodeStream.make(ByteStream.make(client))
+
+        Fibers.make(() :: do
+          stream.pipe(
+            client
+            Transducers.map(request :: request.zip({} Transducers.map((v k) :: (k.to\message, v))))
+            |> Transducers.reduce(server (server, request) :: server.serve(request))
+            |> Transducers.map(server :: server.response.to\bencode)
+            |> Transducers.tap(bc :: bc.println)
+          )
+        end, :, monitor)
+
+        self.()
+      end
+    end
+  })
+
+# Spawn a server that listens to one client
+Server
+  .make(8888)
+  .listen
+
+# Wait on our server so that we don't terminate as this script ends.
+monitor .each ((status, fib, res) :: '$ $'.sprintf(status res).println)
