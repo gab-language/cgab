@@ -2765,15 +2765,6 @@ GAB_API void gab_destroy(struct gab_triple gab) {
    * to ensure that all rc events are processed.
    */
 
-  // First, clear any pending signals.
-  // I'm not sure if this makes sense to do here,
-  // Or if this is the responsibility of user to clear
-  // signal *before* calling this function.
-  // gab_sigclear(gab);
-
-  // gab_gcloglen(gab);
-  gab_assert(!gab_signaling(gab), "NO signaling");
-
   res = gab_sigcoll(gab);
   while (gab_signaling(gab))
     gab_busywait(gab);
