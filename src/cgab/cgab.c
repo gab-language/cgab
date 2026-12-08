@@ -2770,6 +2770,7 @@ GAB_API void gab_destroy(struct gab_triple gab) {
   // gab_sigclear(gab);
 
   // gab_gcloglen(gab);
+  fprintf(stderr, "DESTROYING");
 
   res = gab_sigcoll(gab);
   while (gab_signaling(gab))
