@@ -2113,8 +2113,6 @@ enum __gab_jbstep_k {
   kGAB_JBSTEP_NONE = 2,
 };
 
-GAB_INTERNAL uint8_t __gab_fibop(gab_value fiber);
-
 void gab_jbworked(struct gab_triple gab) {
   // fprintf(stderr, "MARKED WORKED %u WITH %lu\n",
   //         gab.eg->jobs[gab.wkid].consecutive_yields,
@@ -2765,6 +2763,14 @@ GAB_API void gab_destroy(struct gab_triple gab) {
    * to ensure that all rc events are processed.
    */
 
+  // First, clear any pending signals.
+  // I'm not sure if this makes sense to do here,
+  // Or if this is the responsibility of user to clear
+  // signal *before* calling this function.
+  // gab_sigclear(gab);
+
+  // gab_gcloglen(gab);
+
   res = gab_sigcoll(gab);
   while (gab_signaling(gab))
     gab_busywait(gab);
@@ -2920,14 +2926,6 @@ GAB_API bool gab_ndef(struct gab_triple gab, uint64_t len,
 
   return false;
 }
-
-/*
- * Forward declare this.
- *
- * TODO @cgab @feat: This should probably be a valid part of the API.
- */
-GAB_INTERNAL gab_value __gab_chnwaitmatches(struct gab_triple gab, gab_value tk,
-                                            gab_value c, uint64_t t);
 
 GAB_INTERNAL bool __gab_bchnabandon(struct gab_triple gab, gab_value c,
                                     gab_value tk);
@@ -4024,19 +4022,7 @@ GAB_API bool gab_asigcoll(struct gab_triple gab) {
 }
 
 GAB_API bool gab_sigcoll(struct gab_triple gab) {
-  while (!gab_asigcoll(gab))
-    switch (gab_yield(gab)) {
-    case sGAB_COLL:
-      gab_gcepochnext(gab);
-      gab_sigpropagate(gab);
-      return true;
-    case sGAB_TERM:
-      return false;
-    default:
-      break;
-    };
-
-  return true;
+  return gab_signal(gab, sGAB_COLL, 1);
 }
 
 GAB_API struct gab_impl_rest gab_impl(struct gab_triple gab, gab_value message,
@@ -7092,14 +7078,6 @@ GAB_API gab_value gab_shpwith(struct gab_triple gab, gab_value shape,
   }
 }
 
-GAB_INTERNAL uint8_t __gab_fibop(gab_value fiber) {
-  gab_assert(gab_valisfib(fiber), "Invalid kind");
-
-  struct gab_ofiber *f = GAB_VAL_TO_FIBER(fiber);
-
-  return *f->vm.ip;
-}
-
 GAB_INTERNAL bool __gab_fibxchg(gab_value fiber, enum gab_kind new_kind) {
   gab_assert(gab_valisfib(fiber), "Invalid kind");
   gab_assert(new_kind >= kGAB_FIBER_OK && new_kind <= kGAB_FIBER_TERMINATED,
@@ -7507,31 +7485,6 @@ GAB_INTERNAL gab_value __gab_chntake(struct gab_ochannel *channel, uint64_t n,
   __gab_chnepochinc(channel);
 
   return __gab_chnunlock(channel), gab_number(avail);
-}
-
-GAB_INTERNAL gab_value __gab_chnwaitmatches(struct gab_triple gab, gab_value tk,
-                                            gab_value c, uint64_t t) {
-  for (uint64_t i = 0; i < t; i++) {
-    if (!gab_chnmatches(c, tk))
-      return gab_cvalid;
-
-    if (gab_chnisclosed(c))
-      return gab_cundefined;
-
-    switch (gab_yield(gab)) {
-    case sGAB_COLL:
-      gab_gcepochnext(gab);
-      gab_sigpropagate(gab);
-      break;
-    case sGAB_TERM:
-      return gab_cinvalid;
-    default:
-      gab_busywait(gab);
-      break;
-    }
-  }
-
-  return gab_ctimeout;
 }
 
 // Unsafe, non-blocking channel put. Returns the token if put succeeds.
@@ -8879,17 +8832,6 @@ GAB_INTERNAL gab_value __gab_prsprevid(struct gab_triple gab,
 }
 
 GAB_INTERNAL bool __gab_nodeismacro(struct gab_triple gab, gab_value msg) {
-  return gab_valkind(msg) == kGAB_BINARY;
-}
-
-GAB_INTERNAL bool __gab_nodeisspc(struct gab_triple gab, gab_value msg) {
-  if (msg == gab_binary(gab, (uint8_t *)mGAB_ASSIGN))
-    return true;
-
-  if (msg == gab_binary(gab, (uint8_t *)mGAB_BLOCK))
-    return true;
-
-  return false;
   return gab_valkind(msg) == kGAB_BINARY;
 }
 
@@ -12634,10 +12576,6 @@ GAB_INTERNAL struct gab_oblock *__gab_vmframeblk(gab_value *f) {
   return (void *)f[-(1 + FRAME_BK)];
 }
 
-GAB_INTERNAL uint8_t *__gab_vmframeip(gab_value *f) {
-  return (void *)f[-(1 + FRAME_IP)];
-}
-
 GAB_INTERNAL uint64_t __gab_tokenfromip(struct gab_triple gab,
                                         struct gab_oblock *b, uint8_t *ip) {
   struct gab_oprototype *p = GAB_VAL_TO_PROTOTYPE(b->p);
@@ -12709,18 +12647,6 @@ GAB_INTERNAL gab_value __gab_panicstk(struct gab_triple gab, struct gab_vm *vm,
   return err;
 }
 
-GAB_INTERNAL union gab_value_pair __gab_vvmterm(struct gab_triple gab,
-                                                const char *fmt, va_list va) {
-  gab_precondition(gab.wkid != 0, "May not term from wkid 0");
-
-  gab_value fiber = gab_thisfiber(gab);
-
-  if (!__gab_fibxchg(fiber, kGAB_FIBER_TERMINATED))
-    return __gab_fibresult(fiber);
-
-  return __gab_fibresult(fiber);
-}
-
 cGAB_VM_OPCODE_ATTRIBUTES union gab_value_pair
 __gab_vmerr(struct gab_triple *__gab, struct gab_vm *__vm, uint8_t *__ip,
             gab_value *__kb, gab_value *__fb, gab_value *__sp) {
@@ -12758,18 +12684,6 @@ GAB_INTERNAL union gab_value_pair __gab_vvmerror(struct gab_triple gab,
     return __gab_fibresult(fiber);
 
   return (union gab_value_pair){{gab_err, err}};
-}
-
-GAB_INTERNAL union gab_value_pair __gab_vmterm(struct gab_triple gab,
-                                               const char *fmt, ...) {
-  va_list va;
-  va_start(va, fmt);
-
-  union gab_value_pair res = __gab_vvmterm(gab, fmt, va);
-
-  va_end(va);
-
-  return res;
 }
 
 GAB_INTERNAL union gab_value_pair
@@ -13082,10 +12996,6 @@ GAB_INTERNAL bool __gab_vmtrysetuplocalmatch(struct gab_triple gab, gab_value m,
  * These macros are used by `ops.h`, which definies the bytecode operations
  * in terms of these smaller, primitive bytecodes.
  */
-
-/* IMPL in vm.c */
-GAB_INTERNAL union gab_value_pair __gab_vmterm(struct gab_triple gab,
-                                               const char *fmt, ...);
 
 /* IMPL in vm.c */
 GAB_INTERNAL union gab_value_pair __gab_vmyield(struct gab_triple gab,
